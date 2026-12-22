@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <algorithm>
 #ifdef _WIN32
 #include <windows.h>
 #include <winternl.h>
@@ -178,10 +179,11 @@ inline void optixCheckReportError(OptixResult result, char const *const func, co
 
 inline void imageConvertFormat(float* in_ptr, uint8_t in_size, float* out_ptr, uint8_t out_size, unsigned int width, unsigned int height)
 {
+    const size_t copy_count = std::min(in_size, out_size);
     for (unsigned int y=0; y<height; y++)
     for (unsigned int x=0; x<width; x++)
     {
-        memcpy(out_ptr, in_ptr, sizeof(float) * in_size);
+        memcpy(out_ptr, in_ptr, sizeof(float) * copy_count);
         out_ptr += out_size;
         in_ptr += in_size;
     }
@@ -629,8 +631,8 @@ int main(int argc, char *argv[])
     if (mv_loaded)
     {
         mv_roi = OIIO::get_roi_full(g_input_motion_vectors.data->spec());
-        mv_width = normal_roi.width();
-        mv_height = normal_roi.height();
+        mv_width = mv_roi.width();
+        mv_height = mv_roi.height();
         if (mv_width != b_width || mv_height != b_height)
         {
             PrintError("Motion vector image not same resolution as beauty");
