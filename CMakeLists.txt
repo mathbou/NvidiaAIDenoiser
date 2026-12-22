@@ -7,9 +7,10 @@ include(GNUInstallDirs)
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${PROJECT_SOURCE_DIR}/cmake)
 
 # Add CUDA
-find_package(CUDA 12.9 REQUIRED)
+find_package(CUDA 13.5 REQUIRED)
 
 find_package(OpenImageIO CONFIG REQUIRED)
+find_package(OpenEXR CONFIG REQUIRED)
 
 message(STATUS "Found OpenImageIO: ${OpenImageIO_DIR}"
                " (includes: ${OpenImageIO_INCLUDE_DIRS}, library: ${OpenImageIO_LIBRARIES})")
@@ -29,7 +30,17 @@ add_executable(${PROJECT_NAME} ${SOURCES})
 # Link libraries
 target_link_libraries(${PROJECT_NAME}
                       ${CUDA_cudart_static_LIBRARY}
-                      openimageio::openimageio)
+                      openimageio::openimageio
+                      OpenEXR::OpenEXR)
+
+# Conan clears transitive header dirs for OpenEXR/Imath; expose them directly for raw multipart copy.
+include("${CMAKE_BINARY_DIR}/generators/OpenEXR-release-x86_64-data.cmake")
+include("${CMAKE_BINARY_DIR}/generators/Imath-release-x86_64-data.cmake")
+target_include_directories(${PROJECT_NAME} PRIVATE
+    "${openexr_PACKAGE_FOLDER_RELEASE}/include"
+    "${openexr_PACKAGE_FOLDER_RELEASE}/include/OpenEXR"
+    "${Imath_PACKAGE_FOLDER_RELEASE}/include"
+    "${Imath_PACKAGE_FOLDER_RELEASE}/include/Imath")
 
 # Install app and Conan OpenImageIO artifacts explicitly.
 install(TARGETS ${PROJECT_NAME}
