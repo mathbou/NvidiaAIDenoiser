@@ -513,6 +513,126 @@ inline bool writeChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi, const std::
     return buf.set_pixels(roi, OIIO::TypeDesc::FLOAT, all.data());
 }
 
+inline std::string expandFramePattern(const std::string& pattern, int frame)
+{
+    // Support hash padding: frame.####.exr -> frame.0001.exr
+    const size_t hash_pos = pattern.find('#');
+    if (hash_pos != std::string::npos)
+    {
+        size_t hash_end = hash_pos;
+        while (hash_end < pattern.size() && pattern[hash_end] == '#')
+            hash_end++;
+        std::ostringstream oss;
+        oss << std::setw((int)(hash_end - hash_pos)) << std::setfill('0') << frame;
+        return pattern.substr(0, hash_pos) + oss.str() + pattern.substr(hash_end);
+    }
+
+    // Support printf integer padding: frame.%04d.exr or frame.%d.exr
+    const size_t pct_pos = pattern.find('%');
+    if (pct_pos != std::string::npos)
+    {
+        size_t p = pct_pos + 1;
+        while (p < pattern.size() && std::isdigit((unsigned char)pattern[p]))
+            p++;
+        if (p < pattern.size() && pattern[p] == 'd')
+        {
+            const std::string fmt = pattern.substr(pct_pos, p - pct_pos + 1);
+            char buf[64];
+            snprintf(buf, sizeof(buf), fmt.c_str(), frame);
+            return pattern.substr(0, pct_pos) + buf + pattern.substr(p + 1);
+        }
+    }
+
+    return pattern;
+}
+
+inline bool hasFramePattern(const std::string& pattern)
+{
+    return expandFramePattern(pattern, 0) != expandFramePattern(pattern, 1);
+}
+
+inline std::vector<int> discoverSequenceFrames(const std::string& pattern)
+{
+    const std::filesystem::path p(pattern);
+    const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+    const std::string fname = p.filename().string();
+
+    size_t tok_start = std::string::npos, tok_end = std::string::npos;
+    const size_t hash_pos = fname.find('#');
+    if (hash_pos != std::string::npos)
+    {
+        tok_start = hash_pos;
+        tok_end = hash_pos;
+        while (tok_end < fname.size() && fname[tok_end] == '#')
+            tok_end++;
+    }
+    else
+    {
+        const size_t pct_pos = fname.find('%');
+        if (pct_pos != std::string::npos)
+        {
+            size_t q = pct_pos + 1;
+            while (q < fname.size() && std::isdigit((unsigned char)fname[q]))
+                q++;
+            if (q < fname.size() && fname[q] == 'd')
+            {
+                tok_start = pct_pos;
+                tok_end = q + 1;
+            }
+        }
+    }
+
+    std::vector<int> frames;
+    if (tok_start == std::string::npos || !std::filesystem::is_directory(dir))
+        return frames;
+
+    const std::string prefix = fname.substr(0, tok_start);
+    const std::string suffix = fname.substr(tok_end);
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+    {
+        if (!entry.is_regular_file())
+            continue;
+        const std::string name = entry.path().filename().string();
+        if (name.size() <= prefix.size() + suffix.size())
+            continue;
+        if (name.rfind(prefix, 0) != 0)
+            continue;
+        if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+            continue;
+        const std::string mid = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+        bool all_digits = true;
+        for (unsigned char ch : mid)
+            if (!std::isdigit(ch)) { all_digits = false; break; }
+        if (all_digits)
+            frames.push_back(std::stoi(mid));
+    }
+    std::sort(frames.begin(), frames.end());
+    frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    return frames;
+}
+
+inline bool loadImageBuf(ImageInfo& info, const std::string& path, const char* label)
+{
+    if (info.data)
+    {
+        delete info.data;
+        info.data = nullptr;
+    }
+    info.filename = path;
+    if (g_verbosity >= 2)
+        PrintInfo("%s: %s", label, path.c_str());
+    info.data = new OIIO::ImageBuf(path);
+    if (info.data->init_spec(path, 0, 0))
+    {
+        if (g_verbosity >= 2)
+            PrintInfo("Loaded successfully");
+        return true;
+    }
+    PrintError("Failed to load %s", label);
+    PrintError("[OIIO]: %s", info.data->geterror().c_str());
+    return false;
+}
+
 void printParams()
 {
     // Always print parameters if needed
@@ -520,7 +640,9 @@ void printParams()
     g_verbosity = 1;
     PrintInfo("Command line parameters");
     PrintInfo("-v [int]         : log verbosity level 0:disabled 1:simple 2:full (default 2)");
-    PrintInfo("-i [string]      : path to input image (supports multilayer EXR)");
+    PrintInfo("-i [string]      : path to input image or sequence (# / %%0Xd, supports multilayer EXR)");
+    PrintInfo("-s [int]         : start frame for sequence denoising (optional; auto-detected from -i pattern)");
+    PrintInfo("-e [int]         : end frame for sequence denoising (optional; auto-detected from -i pattern)");
     PrintInfo("-ich [string]    : beauty layer or comma-separated channels in input EXR (default: R,G,B[,A])");
     PrintInfo("-pi [string]     : path previous denoised result (optional, required for temporal denoising)");
     PrintInfo("-pich [string]   : previous denoised layer or channels (default: R,G,B[,A] in -pi)");
@@ -606,6 +728,9 @@ int main(int argc, char *argv[])
     // Pass our command line args
     std::string out_suffix;
     std::string beauty_ch_sel, albedo_ch_sel, normal_ch_sel, mv_ch_sel, pi_ch_sel;
+    std::string beauty_pattern, albedo_pattern, normal_pattern, mv_pattern, output_pattern;
+    int frame_start = 0, frame_end = 0;
+    bool has_start = false, has_end = false;
     float blend = 0.f;
     unsigned int hdr = 1;
     unsigned int selected_device_id = 0;
@@ -622,23 +747,19 @@ int main(int argc, char *argv[])
         if (arg == "-i")
         {
             i++;
-            g_input_beauty.filename = std::string( argv[i] );
-            if (g_verbosity >= 2)
-                PrintInfo("Input image: %s", g_input_beauty.filename.c_str());
-            g_input_beauty.data = new OIIO::ImageBuf(g_input_beauty.filename);
-            if (g_input_beauty.data->init_spec(g_input_beauty.filename, 0, 0))
-            {
-                if (g_verbosity >= 2)
-                    PrintInfo("Loaded successfully");
-                b_loaded = true;
-            }
-            else
-            {
-                PrintError("Failed to load input image");
-                PrintError("[OIIO]: %s", g_input_beauty.data->geterror().c_str());
-                cleanup();
-                exitfunc(EXIT_FAILURE);
-            }
+            beauty_pattern = std::string( argv[i] );
+        }
+        else if (arg == "-s")
+        {
+            i++;
+            frame_start = std::stoi(std::string( argv[i] ));
+            has_start = true;
+        }
+        else if (arg == "-e")
+        {
+            i++;
+            frame_end = std::stoi(std::string( argv[i] ));
+            has_end = true;
         }
         else if (arg == "-pi")
         {
@@ -758,70 +879,23 @@ int main(int argc, char *argv[])
         else if (arg == "-n")
         {
             i++;
-            g_input_normal.filename = std::string( argv[i] );
-            if (g_verbosity >= 2)
-                PrintInfo("Normal image: %s", g_input_normal.filename.c_str());
-            g_input_normal.data = new OIIO::ImageBuf(g_input_normal.filename);
-            if (g_input_normal.data->init_spec(g_input_normal.filename, 0, 0))
-            {
-                if (g_verbosity >= 2)
-                    PrintInfo("Loaded successfully");
-                n_loaded = true;
-            }
-            else
-            {
-                PrintError("Failed to load normal image");
-                PrintError("[OIIO]: %s", g_input_normal.data->geterror().c_str());
-                cleanup();
-                exitfunc(EXIT_FAILURE);
-            }
+            normal_pattern = std::string( argv[i] );
         }
         else if (arg == "-a")
         {
             i++;
-            g_input_albedo.filename = std::string( argv[i] );
-            if (g_verbosity >= 2)
-                PrintInfo("Albedo image: %s", g_input_albedo.filename.c_str());
-            g_input_albedo.data = new OIIO::ImageBuf(g_input_albedo.filename);
-            if (g_input_albedo.data->init_spec(g_input_albedo.filename, 0, 0))
-            {
-                if (g_verbosity >= 2)
-                    PrintInfo("Loaded successfully");
-                a_loaded = true;
-            }
-            else
-            {
-                PrintError("Failed to load albedo image");
-                PrintError("[OIIO]: %s", g_input_albedo.data->geterror().c_str());
-                cleanup();
-                exitfunc(EXIT_FAILURE);
-            }
+            albedo_pattern = std::string( argv[i] );
         }
         else if (arg == "-mv")
         {
             i++;
-            g_input_motion_vectors.filename = std::string( argv[i] );
-            if (g_verbosity >= 2)
-                PrintInfo("Motion vector image: %s", g_input_motion_vectors.filename.c_str());
-            g_input_motion_vectors.data = new OIIO::ImageBuf(g_input_motion_vectors.filename);
-            if (g_input_motion_vectors.data->init_spec(g_input_motion_vectors.filename, 0, 0))
-            {
-                if (g_verbosity >= 2)
-                    PrintInfo("Loaded successfully");
-                mv_loaded = true;
-            }
-            else
-            {
-                PrintError("Failed to load motion vector image");
-                PrintError("[OIIO]: %s", g_input_motion_vectors.data->geterror().c_str());
-                cleanup();
-                exitfunc(EXIT_FAILURE);
-            }
+            mv_pattern = std::string( argv[i] );
         }
         else if(arg == "-o")
         {
             i++;
-            g_input_beauty.output_filename = std::string( argv[i] );
+            output_pattern = std::string( argv[i] );
+            g_input_beauty.output_filename = output_pattern;
             if (g_verbosity >= 2)
                 PrintInfo("Output image: %s", g_input_beauty.output_filename.c_str());
         }
@@ -904,6 +978,78 @@ int main(int argc, char *argv[])
         PrintInfo("Using GPU %d: %s (compute %d.%d) with %dMB memory", selected_device_id, g_device_props[selected_device_id].name,
                                                                     g_device_props[selected_device_id].major, g_device_props[selected_device_id].minor,
                                                                     g_device_props[selected_device_id].totalGlobalMem / 1024 / 1024);
+
+    const bool beauty_has_pattern = !beauty_pattern.empty() && hasFramePattern(beauty_pattern);
+    if (beauty_has_pattern && (!has_start || !has_end))
+    {
+        const std::vector<int> discovered = discoverSequenceFrames(beauty_pattern);
+        if (discovered.empty())
+        {
+            PrintError("No frames found matching sequence pattern: %s", beauty_pattern.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        if (!has_start) { frame_start = discovered.front(); has_start = true; }
+        if (!has_end)   { frame_end   = discovered.back();  has_end   = true; }
+        PrintInfo("Auto-detected frame range: %d-%d (%zu frame(s))", frame_start, frame_end, discovered.size());
+    }
+    if (has_start != has_end)
+    {
+        PrintError("Both -s and -e must be specified for sequence denoising");
+        cleanup();
+        exitfunc(EXIT_FAILURE);
+    }
+    const bool sequence_mode = has_start && has_end;
+    if (sequence_mode && frame_end < frame_start)
+    {
+        PrintError("Sequence end frame (%d) must be >= start frame (%d)", frame_end, frame_start);
+        cleanup();
+        exitfunc(EXIT_FAILURE);
+    }
+    if (!sequence_mode)
+        frame_start = frame_end = 0;
+
+    // Load first frame (or single image)
+    if (!beauty_pattern.empty())
+    {
+        const std::string first_beauty = sequence_mode ? expandFramePattern(beauty_pattern, frame_start) : beauty_pattern;
+        if (!loadImageBuf(g_input_beauty, first_beauty, "Input image"))
+        {
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        b_loaded = true;
+    }
+    if (!albedo_pattern.empty())
+    {
+        const std::string first_albedo = sequence_mode ? expandFramePattern(albedo_pattern, frame_start) : albedo_pattern;
+        if (!loadImageBuf(g_input_albedo, first_albedo, "Albedo image"))
+        {
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        a_loaded = true;
+    }
+    if (!normal_pattern.empty())
+    {
+        const std::string first_normal = sequence_mode ? expandFramePattern(normal_pattern, frame_start) : normal_pattern;
+        if (!loadImageBuf(g_input_normal, first_normal, "Normal image"))
+        {
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        n_loaded = true;
+    }
+    if (!mv_pattern.empty())
+    {
+        const std::string first_mv = sequence_mode ? expandFramePattern(mv_pattern, frame_start) : mv_pattern;
+        if (!loadImageBuf(g_input_motion_vectors, first_mv, "Motion vector image"))
+        {
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        mv_loaded = true;
+    }
 
     // Check if a beauty has been loaded
     if (!b_loaded)
@@ -1223,10 +1369,11 @@ int main(int argc, char *argv[])
     denoiser_options.guideNormal = n_loaded;
 
     // Iniitalize the OptiX denoiser
+    const bool temporal_mode = pi_loaded || (sequence_mode && frame_end > frame_start);
     OptixDenoiser optix_denoiser = nullptr;
     OptixDenoiserModelKind model = (hdr) ? OPTIX_DENOISER_MODEL_KIND_HDR : OPTIX_DENOISER_MODEL_KIND_LDR;
     // TODO: supprt temporal AOV denoising
-    if (denoise_aovs && pi_loaded)
+    if (denoise_aovs && temporal_mode)
     {
         PrintError("Temporal AOV denoising not yet supported");
         cleanup();
@@ -1236,8 +1383,8 @@ int main(int argc, char *argv[])
         model = OPTIX_DENOISER_MODEL_KIND_AOV;
 
     // If denoiser-internal data are read/written or sequence mode is active, select kernel-prediction temporal mode.
-    if (pi_loaded)
-        model = pid_loaded || !output_internal_data_filename.empty() ? OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV : OPTIX_DENOISER_MODEL_KIND_TEMPORAL;
+    if (temporal_mode)
+        model = (sequence_mode || pid_loaded || !output_internal_data_filename.empty()) ? OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV : OPTIX_DENOISER_MODEL_KIND_TEMPORAL;
     OPTIX_CHECK( optixDenoiserCreate(optix_context, model, &denoiser_options, &optix_denoiser) );
     // Compute memory needed for the denoiser to exist on the GPU
     OptixDenoiserSizes denoiser_sizes;
@@ -1296,7 +1443,7 @@ int main(int argc, char *argv[])
     }
 
     // If we have a previous frame or are running a temporal sequence, allocate previousOutput buffer
-    if (pi_loaded)
+    if (temporal_mode)
     {
         auto& l = layers[0];
         CU_CHECK(cudaMalloc(((void**)&l.previousOutput.data), sizeof(float) * 4 * b_width * b_height));
@@ -1335,7 +1482,7 @@ int main(int argc, char *argv[])
     // motion vectors
     // if not given on the command line, assume it is the first frame and set them to zero (no motion)
     // assume temporal mode if previous denoised image is given or running a sequence
-    if (mv_loaded || pi_loaded)
+    if (mv_loaded || temporal_mode)
     {
         CU_CHECK(cudaMalloc(((void**)&guide_layer.flow.data), sizeof(float) * 2 * b_width * b_height));
         guide_layer.flow.width              = b_width;
@@ -1348,7 +1495,7 @@ int main(int argc, char *argv[])
     }
 
     // Set up denoiser-internal data for temporal denoising.
-    if (pi_loaded)
+    if (temporal_mode)
     {
         size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
 
@@ -1371,25 +1518,108 @@ int main(int argc, char *argv[])
     unsigned int buffer_size = 4 * b_width * b_height;
     std::vector<float> host_scratch(buffer_size, 0.f);
 
-    // Copy our beauty image data to the GPU
-    beauty_pixels = readChannels(*beauty_buf, beauty_roi, beauty_channels);
-    memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
-    imageConvertFormat(&beauty_pixels[0], (uint8_t)beauty_channels.size(), &host_scratch[0], 4, b_width, b_height);
-    CU_CHECK(cudaMemcpy((void*)layers[0].input.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
-
-    if (pi_loaded)
+    for (int frame = frame_start; frame <= frame_end; ++frame)
     {
-        std::vector<float> pi_pixels = readChannels(*pi_buf, pi_roi, pi_channels);
+        const bool is_first_frame = (frame == frame_start);
+        if (sequence_mode)
+            PrintInfo("=== Frame %d (%d/%d) ===", frame, frame - frame_start + 1, frame_end - frame_start + 1);
+
+        if (!is_first_frame)
+        {
+            const std::string frame_path = expandFramePattern(beauty_pattern, frame);
+            g_input_beauty.filename = frame_path;
+            if (!loadSubimages(frame_path, beauty_parts))
+            {
+                cleanup();
+                exitfunc(EXIT_FAILURE);
+            }
+            beauty_buf = beauty_parts[beauty_sel.subimage].get();
+            beauty_roi = OIIO::get_roi_full(beauty_buf->spec());
+            if (beauty_roi.width() != b_width || beauty_roi.height() != b_height)
+            {
+                PrintError("Frame %d resolution does not match first frame", frame);
+                cleanup();
+                exitfunc(EXIT_FAILURE);
+            }
+            if (!a_from_beauty && a_loaded && hasFramePattern(albedo_pattern))
+            {
+                if (!loadImageBuf(g_input_albedo, expandFramePattern(albedo_pattern, frame), "Albedo image"))
+                {
+                    cleanup();
+                    exitfunc(EXIT_FAILURE);
+                }
+                albedo_buf = g_input_albedo.data;
+            }
+            else if (a_from_beauty)
+                albedo_buf = beauty_parts[albedo_sel.subimage].get();
+
+            if (!n_from_beauty && n_loaded && hasFramePattern(normal_pattern))
+            {
+                if (!loadImageBuf(g_input_normal, expandFramePattern(normal_pattern, frame), "Normal image"))
+                {
+                    cleanup();
+                    exitfunc(EXIT_FAILURE);
+                }
+                normal_buf = g_input_normal.data;
+            }
+            else if (n_from_beauty)
+                normal_buf = beauty_parts[normal_sel.subimage].get();
+
+            if (!mv_from_beauty && mv_loaded && hasFramePattern(mv_pattern))
+            {
+                if (!loadImageBuf(g_input_motion_vectors, expandFramePattern(mv_pattern, frame), "Motion vector image"))
+                {
+                    cleanup();
+                    exitfunc(EXIT_FAILURE);
+                }
+                mv_buf = g_input_motion_vectors.data;
+            }
+            else if (mv_from_beauty)
+                mv_buf = beauty_parts[mv_sel.subimage].get();
+
+            // Ping-pong previous frame output and internal guide layers in GPU memory
+            if (temporal_mode)
+            {
+                std::swap(layers[0].previousOutput.data, layers[0].output.data);
+                std::swap(guide_layer.previousOutputInternalGuideLayer.data, guide_layer.outputInternalGuideLayer.data);
+            }
+        }
+
+        denoiser_params.temporalModeUsePreviousLayers = is_first_frame
+            ? ((pi_loaded && mv_loaded) ? 1 : 0)
+            : (temporal_mode ? 1 : 0);
+
+        // Copy our beauty image data to the GPU
+        // Convert image to float4 to use with the denoiser
+        beauty_pixels = readChannels(*beauty_buf, beauty_roi, beauty_channels);
         memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
-        imageConvertFormat(&pi_pixels[0], (uint8_t)pi_channels.size(), &host_scratch[0], 4, b_width, b_height);
-        CU_CHECK(cudaMemcpy((void*)layers[0].previousOutput.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
-    }
+        imageConvertFormat(&beauty_pixels[0], (uint8_t)beauty_channels.size(), &host_scratch[0], 4, b_width, b_height);
+        // Copy our data to the GPU
+        // First layer must always be beauty AOV
+        CU_CHECK(cudaMemcpy((void*)layers[0].input.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
 
-    if (pid_loaded)
-    {
-        size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
-        CU_CHECK(cudaMemcpy((void*)guide_layer.previousOutputInternalGuideLayer.data, (void*)prev_internal_data.str().c_str(), internal_size, cudaMemcpyHostToDevice));
-    }
+        if (is_first_frame)
+        {
+            // Copy our previous denoised frame data to the GPU (or seed from noisy input in sequence mode)
+            if (pi_loaded)
+            {
+                std::vector<float> pi_pixels = readChannels(*pi_buf, pi_roi, pi_channels);
+                memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
+                imageConvertFormat(&pi_pixels[0], (uint8_t)pi_channels.size(), &host_scratch[0], 4, b_width, b_height);
+                CU_CHECK(cudaMemcpy((void*)layers[0].previousOutput.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
+            }
+            else if (temporal_mode)
+            {
+                CU_CHECK(cudaMemcpy((void*)layers[0].previousOutput.data, (void*)layers[0].input.data, sizeof(float) * buffer_size, cudaMemcpyDeviceToDevice));
+            }
+
+            // Copy previous denoiser-internal data to the GPU
+            if (pid_loaded)
+            {
+                size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
+                CU_CHECK(cudaMemcpy((void*)guide_layer.previousOutputInternalGuideLayer.data, (void*)prev_internal_data.str().c_str(), internal_size, cudaMemcpyHostToDevice));
+            }
+        }
 
     if (a_loaded)
     {
@@ -1492,7 +1722,7 @@ int main(int argc, char *argv[])
     // Copy internal data back to the CPU
     if (!output_internal_data_filename.empty())
     {
-        const std::string oid_path = output_internal_data_filename;
+        const std::string oid_path = sequence_mode ? expandFramePattern(output_internal_data_filename, frame) : output_internal_data_filename;
         size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
         std::vector<char> idata(internal_size);
         CU_CHECK(cudaMemcpy((void*)&idata[0], (void*)guide_layer.outputInternalGuideLayer.data, internal_size, cudaMemcpyDeviceToHost));
@@ -1514,7 +1744,7 @@ int main(int argc, char *argv[])
         PrintError("Something went wrong setting pixels of file %s", g_input_beauty.filename.c_str());
 
     // Save the output image
-    std::string out_path = g_input_beauty.output_filename;
+    std::string out_path = sequence_mode ? expandFramePattern(output_pattern, frame) : output_pattern;
     if (!out_suffix.empty())
     {
         if (out_path.empty())
@@ -1552,6 +1782,7 @@ int main(int argc, char *argv[])
         }
         aov++;
     }
+    } // end frame loop
 
     // Remove our gpu buffers
     for (auto& l : layers)
