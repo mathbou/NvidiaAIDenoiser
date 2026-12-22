@@ -33,14 +33,51 @@ target_link_libraries(${PROJECT_NAME}
                       openimageio::openimageio
                       OpenEXR::OpenEXR)
 
-# Conan clears transitive header dirs for OpenEXR/Imath; expose them directly for raw multipart copy.
-include("${CMAKE_BINARY_DIR}/generators/OpenEXR-release-x86_64-data.cmake")
-include("${CMAKE_BINARY_DIR}/generators/Imath-release-x86_64-data.cmake")
-target_include_directories(${PROJECT_NAME} PRIVATE
-    "${openexr_PACKAGE_FOLDER_RELEASE}/include"
-    "${openexr_PACKAGE_FOLDER_RELEASE}/include/OpenEXR"
-    "${Imath_PACKAGE_FOLDER_RELEASE}/include"
-    "${Imath_PACKAGE_FOLDER_RELEASE}/include/Imath")
+# Conan clears transitive header dirs for OpenEXR/Imath; expose x86_64 dirs for whichever configs are generated.
+foreach(_cfg IN ITEMS release debug relwithdebinfo minsizerel)
+    if(EXISTS "${CMAKE_BINARY_DIR}/generators/OpenEXR-${_cfg}-x86_64-data.cmake")
+        include("${CMAKE_BINARY_DIR}/generators/OpenEXR-${_cfg}-x86_64-data.cmake")
+    endif()
+    if(EXISTS "${CMAKE_BINARY_DIR}/generators/Imath-${_cfg}-x86_64-data.cmake")
+        include("${CMAKE_BINARY_DIR}/generators/Imath-${_cfg}-x86_64-data.cmake")
+    endif()
+endforeach()
+set(_exr_inc_dirs "")
+foreach(_suffix IN ITEMS RELEASE DEBUG RELWITHDEBINFO MINSIZEREL)
+    if(DEFINED openexr_PACKAGE_FOLDER_${_suffix})
+        set(_gen_cfg "${_suffix}")
+        if(_suffix STREQUAL "RELEASE")
+            set(_gen_cfg "Release")
+        elseif(_suffix STREQUAL "DEBUG")
+            set(_gen_cfg "Debug")
+        elseif(_suffix STREQUAL "RELWITHDEBINFO")
+            set(_gen_cfg "RelWithDebInfo")
+        elseif(_suffix STREQUAL "MINSIZEREL")
+            set(_gen_cfg "MinSizeRel")
+        endif()
+        list(APPEND _exr_inc_dirs
+            "$<$<CONFIG:${_gen_cfg}>:${openexr_PACKAGE_FOLDER_${_suffix}}/include>"
+            "$<$<CONFIG:${_gen_cfg}>:${openexr_PACKAGE_FOLDER_${_suffix}}/include/OpenEXR>")
+    endif()
+    if(DEFINED imath_PACKAGE_FOLDER_${_suffix})
+        set(_gen_cfg "${_suffix}")
+        if(_suffix STREQUAL "RELEASE")
+            set(_gen_cfg "Release")
+        elseif(_suffix STREQUAL "DEBUG")
+            set(_gen_cfg "Debug")
+        elseif(_suffix STREQUAL "RELWITHDEBINFO")
+            set(_gen_cfg "RelWithDebInfo")
+        elseif(_suffix STREQUAL "MINSIZEREL")
+            set(_gen_cfg "MinSizeRel")
+        endif()
+        list(APPEND _exr_inc_dirs
+            "$<$<CONFIG:${_gen_cfg}>:${imath_PACKAGE_FOLDER_${_suffix}}/include>"
+            "$<$<CONFIG:${_gen_cfg}>:${imath_PACKAGE_FOLDER_${_suffix}}/include/Imath>")
+    endif()
+endforeach()
+if(_exr_inc_dirs)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${_exr_inc_dirs})
+endif()
 
 # Install app and Conan OpenImageIO artifacts explicitly.
 install(TARGETS ${PROJECT_NAME}
