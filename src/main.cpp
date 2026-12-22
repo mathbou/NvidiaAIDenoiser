@@ -1152,6 +1152,16 @@ int main(int argc, char *argv[])
                                                                     g_device_props[selected_device_id].major, g_device_props[selected_device_id].minor,
                                                                     g_device_props[selected_device_id].totalGlobalMem / 1024 / 1024);
 
+    // OptiX 9.1 requires Turing (compute 7.5 / RTX 2000) or newer
+    const auto& dev_prop = g_device_props[selected_device_id];
+    if (dev_prop.major * 10 + dev_prop.minor < 75)
+    {
+        PrintError("GPU %d (%s, compute %d.%d) is unsupported: OptiX 9.1 requires Turing (compute 7.5 / RTX 2000) or newer",
+                   selected_device_id, dev_prop.name, dev_prop.major, dev_prop.minor);
+        cleanup();
+        exitfunc(EXIT_FAILURE);
+    }
+
     const bool beauty_has_pattern = !beauty_pattern.empty() && hasFramePattern(beauty_pattern);
     if (beauty_has_pattern && (!has_start || !has_end))
     {
