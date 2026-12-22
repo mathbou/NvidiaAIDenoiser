@@ -10,3 +10,14 @@ cmake_layout
 
 [options]
 openimageio/*:shared=False
+openimageio/*:with_ffmpeg=False
+openimageio/*:with_libjxl=False
+openimageio/*:with_libheif=False
+openimageio/*:with_libwebp=False
+openimageio/*:with_freetype=False
+openimageio/*:with_giflib=False
+openimageio/*:with_openjpeg=False
+openimageio/*:with_openjph=False
+openimageio/*:with_ptex=False
+openimageio/*:with_libultrahdr=False
+openimageio/*:with_opencolorio=False
