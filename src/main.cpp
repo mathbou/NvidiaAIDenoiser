@@ -796,6 +796,7 @@ void printParams()
     PrintInfo("-nch [string]    : normal layer/subimage or channels (default: per-renderer, e.g. Arnold N, Blender Denoising Normal)");
     PrintInfo("-mv [string]     : path to motion vector AOV (optional, required for temporal denoising)");
     PrintInfo("-mvch [string]   : motion vector layer/subimage or channels (default: per-renderer, e.g. Arnold motionvector, Blender Vector)");
+    PrintInfo("-g/--guides [str]: companion guide EXR(s) to search for albedo/normal/motion (repeatable)");
     PrintInfo("-pid [string]    : path to prevoius denoiser-internal per-frame data (optional, required for temporal denoising)");
     PrintInfo("-oid [string]    : path to current denoiser-internal per-frame data (optional, required for temporal denoising)");
     PrintInfo("-b [float]       : blend amount (default 0)");
@@ -870,6 +871,7 @@ int main(int argc, char *argv[])
     std::string out_suffix;
     std::string beauty_ch_sel, albedo_ch_sel, normal_ch_sel, mv_ch_sel, pi_ch_sel;
     std::string beauty_pattern, albedo_pattern, normal_pattern, mv_pattern, output_pattern;
+    std::vector<std::string> guide_patterns;
     int frame_start = 0, frame_end = 0;
     bool has_start = false, has_end = false;
     float blend = 0.f;
@@ -1110,6 +1112,11 @@ int main(int argc, char *argv[])
             i++;
             pi_ch_sel = std::string( argv[i] );
         }
+        else if (arg == "-g" || arg == "--guides")
+        {
+            i++;
+            guide_patterns.push_back(std::string( argv[i] ));
+        }
         else if (arg == "-bo" || arg == "--beauty-only")
         {
             beauty_only = true;
@@ -1236,7 +1243,55 @@ int main(int argc, char *argv[])
         PrintInfo("Beauty channels (subimage %d): %s", beauty_sel.subimage,
                   formatChannelList(beauty_buf->spec(), beauty_channels).c_str());
 
+    // Load companion guide files passed with -g / --guides (repeatable)
+    struct GuideSource
+    {
+        std::string pattern;
+        std::string first_path;
+        std::vector<std::unique_ptr<OIIO::ImageBuf>> parts;
+        RendererDefaults rdef;
+    };
+    std::vector<GuideSource> guide_sources;
+    guide_sources.reserve(guide_patterns.size());
+    for (const auto& gp : guide_patterns)
+    {
+        GuideSource gs;
+        gs.pattern = gp;
+        gs.first_path = sequence_mode ? expandFramePattern(gp, frame_start) : gp;
+        if (!loadSubimages(gs.first_path, gs.parts))
+        {
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        gs.rdef = detectRendererDefaults(gs.parts[0]->spec());
+        guide_sources.push_back(std::move(gs));
+    }
+
+    auto findInGuideSources = [&](const std::string& explicit_sel,
+                                  const std::vector<const char*>& fallback_defaults,
+                                  std::vector<const char*> RendererDefaults::* member,
+                                  int max_ch,
+                                  int& out_source_idx) -> ChannelSelection {
+        out_source_idx = -1;
+        for (size_t idx = 0; idx < guide_sources.size(); ++idx)
+        {
+            const auto& gs = guide_sources[idx];
+            ChannelSelection sel = explicit_sel.empty()
+                ? resolveAnyInSubimages(gs.parts, gs.rdef.*member, max_ch)
+                : resolveInSubimages(gs.parts, explicit_sel, max_ch);
+            if (!sel.valid() && explicit_sel.empty())
+                sel = resolveAnyInSubimages(gs.parts, fallback_defaults, max_ch);
+            if (sel.valid())
+            {
+                out_source_idx = (int)idx;
+                return sel;
+            }
+        }
+        return {};
+    };
+
     bool a_from_beauty = false, n_from_beauty = false, mv_from_beauty = false, pi_from_beauty = false;
+    int a_guide_idx = -1, n_guide_idx = -1, mv_guide_idx = -1;
     ChannelSelection albedo_sel, normal_sel, mv_sel, pi_sel;
     std::vector<std::unique_ptr<OIIO::ImageBuf>> albedo_parts, normal_parts, mv_parts;
 
@@ -1276,84 +1331,129 @@ int main(int argc, char *argv[])
     {
         albedo_sel = resolveGuideFile(g_input_albedo.filename, albedo_parts, albedo_ch_sel, rdef.albedo, 4, "albedo");
     }
-    else if (!albedo_ch_sel.empty())
+    else
     {
-        albedo_sel = resolveInSubimages(beauty_parts, albedo_ch_sel, 4);
-        if (!albedo_sel.valid())
+        if (!guide_sources.empty())
         {
-            PrintError("Failed to find albedo channels '%s' in %s", albedo_ch_sel.c_str(), g_input_beauty.filename.c_str());
-            cleanup();
-            exitfunc(EXIT_FAILURE);
+            albedo_sel = findInGuideSources(albedo_ch_sel, rdef.albedo, &RendererDefaults::albedo, 4, a_guide_idx);
+            if (albedo_sel.valid())
+            {
+                a_loaded = true;
+                albedo_pattern = guide_sources[a_guide_idx].pattern;
+            }
         }
-        a_loaded = a_from_beauty = true;
-    }
-    else if (beauty_is_multilayer)
-    {
-        albedo_sel = resolveAnyInSubimages(beauty_parts, rdef.albedo, 4);
-        if (albedo_sel.valid())
+        if (!a_loaded && !albedo_ch_sel.empty())
+        {
+            albedo_sel = resolveInSubimages(beauty_parts, albedo_ch_sel, 4);
+            if (!albedo_sel.valid())
+            {
+                PrintError("Failed to find albedo channels '%s' in %s", albedo_ch_sel.c_str(), g_input_beauty.filename.c_str());
+                cleanup();
+                exitfunc(EXIT_FAILURE);
+            }
             a_loaded = a_from_beauty = true;
+        }
+        else if (!a_loaded && beauty_is_multilayer)
+        {
+            albedo_sel = resolveAnyInSubimages(beauty_parts, rdef.albedo, 4);
+            if (albedo_sel.valid())
+                a_loaded = a_from_beauty = true;
+        }
     }
     std::vector<int>& albedo_channels = albedo_sel.channels;
     if (a_loaded && g_verbosity >= 2)
     {
-        PrintInfo("Albedo channels%s: %s", a_from_beauty ? " (from input)" : "",
-                  formatChannelList((a_from_beauty ? beauty_parts[albedo_sel.subimage] : albedo_parts[albedo_sel.subimage])->spec(), albedo_channels).c_str());
+        const auto& aspec = a_from_beauty ? beauty_parts[albedo_sel.subimage]->spec()
+            : (a_guide_idx >= 0 ? guide_sources[a_guide_idx].parts[albedo_sel.subimage]->spec()
+                                : albedo_parts[albedo_sel.subimage]->spec());
+        PrintInfo("Albedo channels%s: %s", a_from_beauty ? " (from input)" : (a_guide_idx >= 0 ? " (from -g)" : ""),
+                  formatChannelList(aspec, albedo_channels).c_str());
     }
 
     if (n_loaded)
     {
         normal_sel = resolveGuideFile(g_input_normal.filename, normal_parts, normal_ch_sel, rdef.normal, 4, "normal");
     }
-    else if (!normal_ch_sel.empty())
+    else
     {
-        normal_sel = resolveInSubimages(beauty_parts, normal_ch_sel, 4);
-        if (!normal_sel.valid())
+        if (!guide_sources.empty())
         {
-            PrintError("Failed to find normal channels '%s' in %s", normal_ch_sel.c_str(), g_input_beauty.filename.c_str());
-            cleanup();
-            exitfunc(EXIT_FAILURE);
+            normal_sel = findInGuideSources(normal_ch_sel, rdef.normal, &RendererDefaults::normal, 4, n_guide_idx);
+            if (normal_sel.valid())
+            {
+                n_loaded = true;
+                normal_pattern = guide_sources[n_guide_idx].pattern;
+            }
         }
-        n_loaded = n_from_beauty = true;
-    }
-    else if (beauty_is_multilayer && a_loaded)
-    {
-        normal_sel = resolveAnyInSubimages(beauty_parts, rdef.normal, 4);
-        if (normal_sel.valid())
+        if (!n_loaded && !normal_ch_sel.empty())
+        {
+            normal_sel = resolveInSubimages(beauty_parts, normal_ch_sel, 4);
+            if (!normal_sel.valid())
+            {
+                PrintError("Failed to find normal channels '%s' in %s", normal_ch_sel.c_str(), g_input_beauty.filename.c_str());
+                cleanup();
+                exitfunc(EXIT_FAILURE);
+            }
             n_loaded = n_from_beauty = true;
+        }
+        else if (!n_loaded && beauty_is_multilayer && a_loaded)
+        {
+            normal_sel = resolveAnyInSubimages(beauty_parts, rdef.normal, 4);
+            if (normal_sel.valid())
+                n_loaded = n_from_beauty = true;
+        }
     }
     std::vector<int>& normal_channels = normal_sel.channels;
     if (n_loaded && g_verbosity >= 2)
     {
-        PrintInfo("Normal channels%s: %s", n_from_beauty ? " (from input)" : "",
-                  formatChannelList((n_from_beauty ? beauty_parts[normal_sel.subimage] : normal_parts[normal_sel.subimage])->spec(), normal_channels).c_str());
+        const auto& nspec = n_from_beauty ? beauty_parts[normal_sel.subimage]->spec()
+            : (n_guide_idx >= 0 ? guide_sources[n_guide_idx].parts[normal_sel.subimage]->spec()
+                                : normal_parts[normal_sel.subimage]->spec());
+        PrintInfo("Normal channels%s: %s", n_from_beauty ? " (from input)" : (n_guide_idx >= 0 ? " (from -g)" : ""),
+                  formatChannelList(nspec, normal_channels).c_str());
     }
 
     if (mv_loaded)
     {
         mv_sel = resolveGuideFile(g_input_motion_vectors.filename, mv_parts, mv_ch_sel, rdef.motion, 2, "motion vector");
     }
-    else if (!mv_ch_sel.empty())
+    else
     {
-        mv_sel = resolveInSubimages(beauty_parts, mv_ch_sel, 2);
-        if (!mv_sel.valid())
+        if (!guide_sources.empty())
         {
-            PrintError("Failed to find motion vector channels '%s' in %s", mv_ch_sel.c_str(), g_input_beauty.filename.c_str());
-            cleanup();
-            exitfunc(EXIT_FAILURE);
+            mv_sel = findInGuideSources(mv_ch_sel, rdef.motion, &RendererDefaults::motion, 2, mv_guide_idx);
+            if (mv_sel.valid())
+            {
+                mv_loaded = true;
+                mv_pattern = guide_sources[mv_guide_idx].pattern;
+            }
         }
-        mv_loaded = mv_from_beauty = true;
-    }
-    else if (beauty_is_multilayer)
-    {
-        mv_sel = resolveAnyInSubimages(beauty_parts, rdef.motion, 2);
-        if (mv_sel.valid())
+        if (!mv_loaded && !mv_ch_sel.empty())
+        {
+            mv_sel = resolveInSubimages(beauty_parts, mv_ch_sel, 2);
+            if (!mv_sel.valid())
+            {
+                PrintError("Failed to find motion vector channels '%s' in %s", mv_ch_sel.c_str(), g_input_beauty.filename.c_str());
+                cleanup();
+                exitfunc(EXIT_FAILURE);
+            }
             mv_loaded = mv_from_beauty = true;
+        }
+        else if (!mv_loaded && beauty_is_multilayer)
+        {
+            mv_sel = resolveAnyInSubimages(beauty_parts, rdef.motion, 2);
+            if (mv_sel.valid())
+                mv_loaded = mv_from_beauty = true;
+        }
     }
     std::vector<int>& mv_channels = mv_sel.channels;
     if (mv_loaded && g_verbosity >= 2)
     {
-        PrintInfo("Motion vector channels%s: %s", mv_from_beauty ? " (from input)" : "",
-                  formatChannelList((mv_from_beauty ? beauty_parts[mv_sel.subimage] : mv_parts[mv_sel.subimage])->spec(), mv_channels).c_str());
+        const auto& mspec = mv_from_beauty ? beauty_parts[mv_sel.subimage]->spec()
+            : (mv_guide_idx >= 0 ? guide_sources[mv_guide_idx].parts[mv_sel.subimage]->spec()
+                                 : mv_parts[mv_sel.subimage]->spec());
+        PrintInfo("Motion vector channels%s: %s", mv_from_beauty ? " (from input)" : (mv_guide_idx >= 0 ? " (from -g)" : ""),
+                  formatChannelList(mspec, mv_channels).c_str());
     }
 
     if (pi_loaded)
@@ -1422,9 +1522,15 @@ int main(int argc, char *argv[])
     }
 
 
-    OIIO::ImageBuf* albedo_buf = a_from_beauty ? beauty_parts[albedo_sel.subimage].get() : (a_loaded ? albedo_parts[albedo_sel.subimage].get() : nullptr);
-    OIIO::ImageBuf* normal_buf = n_from_beauty ? beauty_parts[normal_sel.subimage].get() : (n_loaded ? normal_parts[normal_sel.subimage].get() : nullptr);
-    OIIO::ImageBuf* mv_buf     = mv_from_beauty ? beauty_parts[mv_sel.subimage].get() : (mv_loaded ? mv_parts[mv_sel.subimage].get() : nullptr);
+    OIIO::ImageBuf* albedo_buf = a_from_beauty ? beauty_parts[albedo_sel.subimage].get()
+        : (a_guide_idx >= 0 ? guide_sources[a_guide_idx].parts[albedo_sel.subimage].get()
+                            : (a_loaded ? albedo_parts[albedo_sel.subimage].get() : nullptr));
+    OIIO::ImageBuf* normal_buf = n_from_beauty ? beauty_parts[normal_sel.subimage].get()
+        : (n_guide_idx >= 0 ? guide_sources[n_guide_idx].parts[normal_sel.subimage].get()
+                            : (n_loaded ? normal_parts[normal_sel.subimage].get() : nullptr));
+    OIIO::ImageBuf* mv_buf     = mv_from_beauty ? beauty_parts[mv_sel.subimage].get()
+        : (mv_guide_idx >= 0 ? guide_sources[mv_guide_idx].parts[mv_sel.subimage].get()
+                             : (mv_loaded ? mv_parts[mv_sel.subimage].get() : nullptr));
     OIIO::ImageBuf* pi_buf     = pi_from_beauty ? beauty_parts[pi_sel.subimage].get() : g_input_prev_denoised_frame.data;
 
     OIIO::ROI beauty_roi, albedo_roi, normal_roi, mv_roi, pi_roi;
