@@ -797,6 +797,7 @@ void printParams()
     PrintInfo("-mv [string]     : path to motion vector AOV (optional, required for temporal denoising)");
     PrintInfo("-mvch [string]   : motion vector layer/subimage or channels (default: per-renderer, e.g. Arnold motionvector, Blender Vector)");
     PrintInfo("-g/--guides [str]: companion guide EXR(s) to search for albedo/normal/motion (repeatable)");
+    PrintInfo("-t/--temp-dir [p]: write EXRs to local temp dir first, then move/copy to -o (path optional; defaults to OS temp)");
     PrintInfo("-pid [string]    : path to prevoius denoiser-internal per-frame data (optional, required for temporal denoising)");
     PrintInfo("-oid [string]    : path to current denoiser-internal per-frame data (optional, required for temporal denoising)");
     PrintInfo("-b [float]       : blend amount (default 0)");
@@ -872,6 +873,8 @@ int main(int argc, char *argv[])
     std::string beauty_ch_sel, albedo_ch_sel, normal_ch_sel, mv_ch_sel, pi_ch_sel;
     std::string beauty_pattern, albedo_pattern, normal_pattern, mv_pattern, output_pattern;
     std::vector<std::string> guide_patterns;
+    std::string temp_dir;
+    bool use_temp_dir = false;
     int frame_start = 0, frame_end = 0;
     bool has_start = false, has_end = false;
     float blend = 0.f;
@@ -1116,6 +1119,21 @@ int main(int argc, char *argv[])
         {
             i++;
             guide_patterns.push_back(std::string( argv[i] ));
+        }
+        else if (arg == "-t" || arg == "--temp-dir")
+        {
+            use_temp_dir = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+            {
+                i++;
+                temp_dir = std::string( argv[i] );
+            }
+            else
+            {
+                temp_dir = (std::filesystem::temp_directory_path() / "nvidia_ai_denoiser").string();
+            }
+            if (g_verbosity >= 2)
+                PrintInfo("Temp output dir: %s", temp_dir.c_str());
         }
         else if (arg == "-bo" || arg == "--beauty-only")
         {
@@ -1512,6 +1530,9 @@ int main(int argc, char *argv[])
             std::filesystem::create_directories(op);
         }
     }
+
+    if (use_temp_dir)
+        std::filesystem::create_directories(temp_dir);
 
     // If no output path then we need an suffix for the new file
     if (g_input_beauty.output_filename.empty() && out_suffix.empty())
@@ -2087,8 +2108,11 @@ int main(int argc, char *argv[])
         if (write_future.valid())
             write_future.get();
 
-        const std::string out_path = computeOutPath(frame, cur_fd.beauty_filename);
-        auto writeTask = [out_path,
+        const std::string final_out_path = computeOutPath(frame, cur_fd.beauty_filename);
+        const std::string stage_out_path = use_temp_dir
+            ? (std::filesystem::path(temp_dir) / std::filesystem::path(final_out_path).filename()).string()
+            : final_out_path;
+        auto writeTask = [final_out_path, stage_out_path, use_temp_dir,
                           parts = std::move(cur_fd.beauty_parts),
                           roi = cur_fd.beauty_roi, channels = beauty_channels,
                           all_pixels = std::move(cur_fd.beauty_all),
@@ -2098,14 +2122,35 @@ int main(int argc, char *argv[])
                           beauty_only]() mutable {
             const size_t npixels = static_cast<size_t>(roi.width()) * roi.height();
             const size_t nch = std::min<size_t>(channels.size(), 4);
-            remove(out_path.c_str());
+            remove(stage_out_path.c_str());
+
+            auto finalizeTemp = [&]() {
+                if (!use_temp_dir)
+                {
+                    PrintInfo("Written out: %s", final_out_path.c_str());
+                    return;
+                }
+                std::error_code ec;
+                std::filesystem::rename(stage_out_path, final_out_path, ec);
+                if (ec)
+                {
+                    ec.clear();
+                    std::filesystem::copy_file(stage_out_path, final_out_path,
+                                               std::filesystem::copy_options::overwrite_existing, ec);
+                    std::filesystem::remove(stage_out_path);
+                }
+                if (ec)
+                    PrintError("Could not move %s to %s: %s", stage_out_path.c_str(), final_out_path.c_str(), ec.message().c_str());
+                else
+                    PrintInfo("Written out: %s", final_out_path.c_str());
+            };
 
             if (beauty_only)
             {
-                auto out = OIIO::ImageOutput::create(out_path);
+                auto out = OIIO::ImageOutput::create(stage_out_path);
                 if (!out)
                 {
-                    PrintError("Could not create output writer for %s", out_path.c_str());
+                    PrintError("Could not create output writer for %s", stage_out_path.c_str());
                     return;
                 }
                 const OIIO::ImageSpec& in_spec = parts[subidx]->spec();
@@ -2123,7 +2168,7 @@ int main(int argc, char *argv[])
                 if (!comp.empty())
                     spec.attribute("compression", comp);
 
-                bool ok = out->open(out_path, spec);
+                bool ok = out->open(stage_out_path, spec);
                 if (ok)
                 {
                     if (nch == 4)
@@ -2138,9 +2183,9 @@ int main(int argc, char *argv[])
                     }
                 }
                 if (ok && out->close())
-                    PrintInfo("Written out: %s", out_path.c_str());
+                    finalizeTemp();
                 else
-                    PrintError("Could not save file %s: %s", out_path.c_str(), out->geterror().c_str());
+                    PrintError("Could not save file %s: %s", stage_out_path.c_str(), out->geterror().c_str());
                 return;
             }
 
@@ -2150,10 +2195,10 @@ int main(int argc, char *argv[])
                 for (size_t c = 0; c < nch; ++c)
                     all_pixels[i * total_ch + channels[c]] = denoised_f4[i * 4 + c];
 
-            if (writeMultipartImage(out_path, parts, subidx, &all_pixels, in_path))
-                PrintInfo("Written out: %s", out_path.c_str());
+            if (writeMultipartImage(stage_out_path, parts, subidx, &all_pixels, in_path))
+                finalizeTemp();
             else
-                PrintError("Could not save file %s", out_path.c_str());
+                PrintError("Could not save file %s", stage_out_path.c_str());
         };
 
         if (use_pipeline)
