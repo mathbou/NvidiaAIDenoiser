@@ -8,6 +8,7 @@ This is a simple implementation of NVidia AI denoiser. You can find a pre-built 
 ```
 python3 -m pip install conan
 conan profile detect --force
+$env:PATH = (($env:PATH -split ';' | Where-Object { $_ -ne '"' }) -join ';') + ';C:\Program Files (x86)\Microsoft Visual Studio\Installer'
 conan install . --build=missing -s:h compiler.cppstd=20 -s:b compiler.cppstd=20
 cmake -S . -B build -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_TOOLCHAIN_FILE=build/generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=./out
 cmake --build build --config Release
@@ -18,15 +19,22 @@ cmake --install build --config Release
 Command line parameters
 * Command line parameters
 * -v [int]         : log verbosity level 0:disabled 1:simple 2:full (default 2)
-* -i [string]      : path to input image
+* -i [string]      : path to input image or sequence (# / %0Xd, supports multilayer EXR)
+* -s [int]         : start frame for sequence denoising (optional; auto-detected from -i pattern)
+* -e [int]         : end frame for sequence denoising (optional; auto-detected from -i pattern)
+* -ich [string]    : beauty layer or comma-separated channels in input EXR (default: R,G,B[,A])
 * -pi [string]     : path previous denoised result (optional, required for temporal denoising)
+* -pich [string]   : previous denoised layer or channels (default: R,G,B[,A] in -pi)
 * -aov%d [string]  : path to additional input AOV image to denoise
 * -oaov%d [string] : path to additional AOV output image to denoise
-* -o [string]      : path to output image
+* -o [string]      : path to output image or folder (reuses input filename when folder)
 * -os [string]     : output suffix appended to input filename to create output image filename
 * -a [string]      : path to input albedo AOV (optional)
+* -ach [string]    : albedo layer/subimage or channels (default: per-renderer, e.g. Arnold denoise_albedo/albedo, Blender Denoising Albedo)
 * -n [string]      : path to input normal AOV (optional, requires albedo AOV)
+* -nch [string]    : normal layer/subimage or channels (default: per-renderer, e.g. Arnold N, Blender Denoising Normal)
 * -mv [string]     : path to motion vector AOV (optional, required for temporal denoising)
+* -mvch [string]   : motion vector layer/subimage or channels (default: per-renderer, e.g. Arnold motionvector, Blender Vector)
 * -pid [string]    : path to prevoius denoiser-internal per-frame data (optional, required for temporal denoising)
 * -oid [string]    : path to current denoiser-internal per-frame data (optional, required for temporal denoising)
 * -b [float]       : blend amount (default 0)
