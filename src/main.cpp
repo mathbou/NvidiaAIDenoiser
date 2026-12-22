@@ -648,7 +648,7 @@ void printParams()
     PrintInfo("-pich [string]   : previous denoised layer or channels (default: R,G,B[,A] in -pi)");
     PrintInfo("-aov%d [string]  : path to additional input AOV image to denoise");
     PrintInfo("-oaov%d [string] : path to additional AOV output image to denoise");
-    PrintInfo("-o [string]      : path to output image");
+    PrintInfo("-o [string]      : path to output image or folder (reuses input filename when folder)");
     PrintInfo("-os [string]     : output suffix appended to input filename to create output image filename");
     PrintInfo("-a [string]      : path to input albedo AOV (optional)");
     PrintInfo("-ach [string]    : albedo layer/subimage or channels (default: per-renderer, e.g. Arnold denoise_albedo/albedo, Blender Denoising Albedo)");
@@ -1229,18 +1229,24 @@ int main(int argc, char *argv[])
         exitfunc(EXIT_FAILURE);
     }
 
-    // Check for a file extension
-    if (!g_input_beauty.output_filename.empty())
+    // Treat -o as a folder if it is an existing directory, ends with a slash, or has no extension
+    bool output_is_dir = false;
+    if (!output_pattern.empty())
     {
-        int ext_loc = (int)g_input_beauty.output_filename.find_last_of(".");
-        ext_loc++;
-        const char* ext_c = g_input_beauty.output_filename.c_str()+ext_loc;
-        std::string ext(ext_c);
-        if (!ext.size())
+        const char back = output_pattern.back();
+        const std::filesystem::path op(output_pattern);
+        output_is_dir = std::filesystem::is_directory(op) || back == '/' || back == '\\' || !op.has_extension();
+        if (output_is_dir)
         {
-            PrintError("No output file extension");
-            cleanup();
-            exitfunc(EXIT_FAILURE);
+            const std::filesystem::path ip(g_input_beauty.filename);
+            const std::filesystem::path in_dir = ip.has_parent_path() ? ip.parent_path() : std::filesystem::path(".");
+            if (std::filesystem::weakly_canonical(op) == std::filesystem::weakly_canonical(in_dir))
+            {
+                PrintError("Output folder cannot be the same as input folder: %s", output_pattern.c_str());
+                cleanup();
+                exitfunc(EXIT_FAILURE);
+            }
+            std::filesystem::create_directories(op);
         }
     }
 
@@ -1744,14 +1750,20 @@ int main(int argc, char *argv[])
         PrintError("Something went wrong setting pixels of file %s", g_input_beauty.filename.c_str());
 
     // Save the output image
-    std::string out_path = sequence_mode ? expandFramePattern(output_pattern, frame) : output_pattern;
+    std::string out_path;
+    if (output_is_dir)
+        out_path = (std::filesystem::path(output_pattern) / std::filesystem::path(g_input_beauty.filename).filename()).string();
+    else
+        out_path = sequence_mode ? expandFramePattern(output_pattern, frame) : output_pattern;
     if (!out_suffix.empty())
     {
         if (out_path.empty())
             out_path = g_input_beauty.filename;
-        int ext_loc = (int)out_path.find_last_of(".");
-        const char* ext_c = out_path.c_str() + ext_loc;
-        out_path = out_path.substr(0, ext_loc) + out_suffix + ext_c;
+        size_t ext_loc = out_path.find_last_of('.');
+        if (ext_loc != std::string::npos)
+            out_path = out_path.substr(0, ext_loc) + out_suffix + out_path.substr(ext_loc);
+        else
+            out_path += out_suffix;
     }
     remove(out_path.c_str());
     if (writeMultipartImage(out_path, beauty_parts))
