@@ -20,6 +20,9 @@
 #include <string>
 #include <unordered_map>
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <memory>
 #ifdef _WIN32
 #include <windows.h>
 #include <winternl.h>
@@ -189,6 +192,278 @@ inline void imageConvertFormat(float* in_ptr, uint8_t in_size, float* out_ptr, u
     }
 }
 
+inline int channelOrderRank(const std::string& ch_name)
+{
+    const size_t dot = ch_name.find_last_of('.');
+    const std::string suffix = (dot == std::string::npos) ? ch_name : ch_name.substr(dot + 1);
+    if (suffix == "R" || suffix == "r" || suffix == "X" || suffix == "x" || suffix == "U" || suffix == "u") return 0;
+    if (suffix == "G" || suffix == "g" || suffix == "Y" || suffix == "y" || suffix == "V" || suffix == "v") return 1;
+    if (suffix == "B" || suffix == "b" || suffix == "Z" || suffix == "z") return 2;
+    if (suffix == "A" || suffix == "a") return 3;
+    return 4;
+}
+
+inline std::vector<int> resolveChannels(const OIIO::ImageSpec& spec, const std::string& selector, int max_channels)
+{
+    std::vector<int> indices;
+    const auto& names = spec.channelnames;
+
+    if (selector.find(',') != std::string::npos)
+    {
+        std::stringstream ss(selector);
+        std::string token;
+        while (std::getline(ss, token, ','))
+        {
+            bool found = false;
+            for (int i = 0; i < (int)names.size(); ++i)
+            {
+                if (names[i] == token)
+                {
+                    indices.push_back(i);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return {};
+        }
+    }
+    else
+    {
+        const std::string prefix = selector + ".";
+        for (int i = 0; i < (int)names.size(); ++i)
+        {
+            if (names[i] == selector || names[i].rfind(prefix, 0) == 0)
+                indices.push_back(i);
+        }
+        std::stable_sort(indices.begin(), indices.end(), [&](int a, int b) {
+            return channelOrderRank(names[a]) < channelOrderRank(names[b]);
+        });
+    }
+
+    if ((int)indices.size() > max_channels)
+        indices.resize(max_channels);
+    return indices;
+}
+
+inline std::vector<int> resolveDefaultBeautyChannels(const OIIO::ImageSpec& spec, int max_channels)
+{
+    const auto& names = spec.channelnames;
+    std::vector<int> rgb;
+    for (const char* target : {"R", "G", "B", "A"})
+    {
+        if ((int)rgb.size() >= max_channels)
+            break;
+        for (int i = 0; i < (int)names.size(); ++i)
+        {
+            if (names[i] == target)
+            {
+                rgb.push_back(i);
+                break;
+            }
+        }
+    }
+    if (rgb.size() >= 3)
+        return rgb;
+
+    const int count = std::min((int)spec.nchannels, max_channels);
+    std::vector<int> fallback(count);
+    for (int i = 0; i < count; ++i)
+        fallback[i] = i;
+    return fallback;
+}
+
+struct ChannelSelection
+{
+    int subimage = -1;
+    std::vector<int> channels;
+    bool valid() const { return subimage >= 0 && !channels.empty(); }
+};
+
+inline bool loadSubimages(const std::string& path, std::vector<std::unique_ptr<OIIO::ImageBuf>>& parts)
+{
+    parts.clear();
+    auto first = std::make_unique<OIIO::ImageBuf>(path);
+    if (!first->init_spec(path, 0, 0))
+    {
+        PrintError("Failed to load image %s", path.c_str());
+        PrintError("[OIIO]: %s", first->geterror().c_str());
+        return false;
+    }
+    const int nsub = std::max(1, first->nsubimages());
+    parts.push_back(std::move(first));
+    for (int s = 1; s < nsub; ++s)
+    {
+        auto buf = std::make_unique<OIIO::ImageBuf>(path);
+        if (!buf->init_spec(path, s, 0))
+        {
+            PrintError("Failed to load subimage %d of %s", s, path.c_str());
+            PrintError("[OIIO]: %s", buf->geterror().c_str());
+            parts.clear();
+            return false;
+        }
+        parts.push_back(std::move(buf));
+    }
+    return true;
+}
+
+inline std::vector<int> sortedAllChannels(const OIIO::ImageSpec& spec, int max_channels)
+{
+    std::vector<int> idx(spec.nchannels);
+    for (int i = 0; i < (int)spec.nchannels; ++i)
+        idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
+        return channelOrderRank(spec.channelnames[a]) < channelOrderRank(spec.channelnames[b]);
+    });
+    if ((int)idx.size() > max_channels)
+        idx.resize(max_channels);
+    return idx;
+}
+
+inline ChannelSelection resolveInSubimages(const std::vector<std::unique_ptr<OIIO::ImageBuf>>& parts,
+                                           const std::string& selector, int max_channels)
+{
+    const std::string dot_suffix = "." + selector;
+    // Match multipart EXR subimage name first (exact or ".<selector>" suffix, e.g. "ViewLayer.Denoising Albedo")
+    for (int s = 0; s < (int)parts.size(); ++s)
+    {
+        const OIIO::ImageSpec& spec = parts[s]->spec();
+        const std::string subname = spec.get_string_attribute("oiio:subimagename");
+        if (!subname.empty() &&
+            (subname == selector ||
+             (subname.size() > dot_suffix.size() &&
+              subname.compare(subname.size() - dot_suffix.size(), dot_suffix.size(), dot_suffix) == 0)))
+        {
+            auto ch = sortedAllChannels(spec, max_channels);
+            if (!ch.empty())
+                return {s, ch};
+        }
+    }
+    // Otherwise match channel prefix or comma-separated list inside any subimage
+    for (int s = 0; s < (int)parts.size(); ++s)
+    {
+        auto ch = resolveChannels(parts[s]->spec(), selector, max_channels);
+        if (!ch.empty())
+            return {s, ch};
+    }
+    return {};
+}
+
+inline ChannelSelection resolveAnyInSubimages(const std::vector<std::unique_ptr<OIIO::ImageBuf>>& parts,
+                                              const std::vector<const char*>& candidates, int max_channels)
+{
+    for (const char* name : candidates)
+    {
+        auto sel = resolveInSubimages(parts, name, max_channels);
+        if (sel.valid())
+            return sel;
+    }
+    return {};
+}
+
+inline bool writeMultipartImage(const std::string& out_path, const std::vector<std::unique_ptr<OIIO::ImageBuf>>& parts)
+{
+    if (parts.size() <= 1)
+        return parts[0]->write(out_path);
+
+    auto out = OIIO::ImageOutput::create(out_path);
+    if (!out)
+    {
+        PrintError("Could not create output writer for %s", out_path.c_str());
+        return false;
+    }
+
+    std::vector<OIIO::ImageSpec> specs;
+    specs.reserve(parts.size());
+    for (const auto& p : parts)
+        specs.push_back(p->spec());
+
+    if (!out->open(out_path, (int)specs.size(), specs.data()))
+    {
+        PrintError("[OIIO]: %s", out->geterror().c_str());
+        return false;
+    }
+
+    for (size_t s = 0; s < parts.size(); ++s)
+    {
+        if (s > 0 && !out->open(out_path, specs[s], OIIO::ImageOutput::AppendSubimage))
+        {
+            PrintError("[OIIO]: %s", out->geterror().c_str());
+            return false;
+        }
+        const OIIO::ImageSpec& spec = parts[s]->spec();
+        const OIIO::ROI roi = OIIO::get_roi_full(spec);
+        const size_t total = static_cast<size_t>(roi.width()) * roi.height() * spec.nchannels;
+        std::vector<float> pixels(total);
+        if (!parts[s]->get_pixels(roi, OIIO::TypeDesc::FLOAT, pixels.data()) ||
+            !out->write_image(OIIO::TypeDesc::FLOAT, pixels.data()))
+        {
+            PrintError("[OIIO]: %s", out->geterror().c_str());
+            return false;
+        }
+    }
+    return out->close();
+}
+
+inline std::string formatChannelList(const OIIO::ImageSpec& spec, const std::vector<int>& channels)
+{
+    std::string out;
+    for (size_t i = 0; i < channels.size(); ++i)
+    {
+        if (i) out += ", ";
+        out += spec.channelnames[channels[i]];
+    }
+    return out;
+}
+
+inline std::vector<float> readChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi, const std::vector<int>& channels)
+{
+    const size_t npixels = static_cast<size_t>(roi.width()) * roi.height();
+    const int total_ch = roi.nchannels();
+    std::vector<float> all(npixels * total_ch);
+    buf.get_pixels(roi, OIIO::TypeDesc::FLOAT, all.data());
+
+    if ((int)channels.size() == total_ch)
+    {
+        bool identity = true;
+        for (int c = 0; c < total_ch; ++c)
+            if (channels[c] != c) { identity = false; break; }
+        if (identity)
+            return all;
+    }
+
+    std::vector<float> out(npixels * channels.size());
+    for (size_t i = 0; i < npixels; ++i)
+        for (size_t c = 0; c < channels.size(); ++c)
+            out[i * channels.size() + c] = all[i * total_ch + channels[c]];
+    return out;
+}
+
+inline bool writeChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi, const std::vector<int>& channels, const std::vector<float>& src)
+{
+    const size_t npixels = static_cast<size_t>(roi.width()) * roi.height();
+    const int total_ch = roi.nchannels();
+
+    if ((int)channels.size() == total_ch)
+    {
+        bool identity = true;
+        for (int c = 0; c < total_ch; ++c)
+            if (channels[c] != c) { identity = false; break; }
+        if (identity)
+            return buf.set_pixels(roi, OIIO::TypeDesc::FLOAT, src.data());
+    }
+
+    std::vector<float> all(npixels * total_ch);
+    if (!buf.get_pixels(roi, OIIO::TypeDesc::FLOAT, all.data()))
+        return false;
+
+    for (size_t i = 0; i < npixels; ++i)
+        for (size_t c = 0; c < channels.size(); ++c)
+            all[i * total_ch + channels[c]] = src[i * channels.size() + c];
+
+    return buf.set_pixels(roi, OIIO::TypeDesc::FLOAT, all.data());
+}
+
 void printParams()
 {
     // Always print parameters if needed
@@ -196,15 +471,20 @@ void printParams()
     g_verbosity = 1;
     PrintInfo("Command line parameters");
     PrintInfo("-v [int]         : log verbosity level 0:disabled 1:simple 2:full (default 2)");
-    PrintInfo("-i [string]      : path to input image");
+    PrintInfo("-i [string]      : path to input image (supports multilayer EXR)");
+    PrintInfo("-ich [string]    : beauty layer or comma-separated channels in input EXR (default: R,G,B[,A])");
     PrintInfo("-pi [string]     : path previous denoised result (optional, required for temporal denoising)");
+    PrintInfo("-pich [string]   : previous denoised layer or channels (default: R,G,B[,A] in -pi)");
     PrintInfo("-aov%d [string]  : path to additional input AOV image to denoise");
     PrintInfo("-oaov%d [string] : path to additional AOV output image to denoise");
     PrintInfo("-o [string]      : path to output image");
     PrintInfo("-os [string]     : output suffix appended to input filename to create output image filename");
     PrintInfo("-a [string]      : path to input albedo AOV (optional)");
+    PrintInfo("-ach [string]    : albedo layer/subimage or channels (default: per-renderer, e.g. Arnold denoise_albedo/albedo, Blender Denoising Albedo)");
     PrintInfo("-n [string]      : path to input normal AOV (optional, requires albedo AOV)");
+    PrintInfo("-nch [string]    : normal layer/subimage or channels (default: per-renderer, e.g. Arnold N, Blender Denoising Normal)");
     PrintInfo("-mv [string]     : path to motion vector AOV (optional, required for temporal denoising)");
+    PrintInfo("-mvch [string]   : motion vector layer/subimage or channels (default: per-renderer, e.g. Arnold motionvector, Blender Vector)");
     PrintInfo("-pid [string]    : path to prevoius denoiser-internal per-frame data (optional, required for temporal denoising)");
     PrintInfo("-oid [string]    : path to current denoiser-internal per-frame data (optional, required for temporal denoising)");
     PrintInfo("-b [float]       : blend amount (default 0)");
@@ -276,6 +556,7 @@ int main(int argc, char *argv[])
 
     // Pass our command line args
     std::string out_suffix;
+    std::string beauty_ch_sel, albedo_ch_sel, normal_ch_sel, mv_ch_sel, pi_ch_sel;
     float blend = 0.f;
     unsigned int hdr = 1;
     unsigned int selected_device_id = 0;
@@ -539,6 +820,31 @@ int main(int argc, char *argv[])
             if (g_verbosity >= 2)
                 PrintInfo("Number of repeats set to %d", num_runs);
         }
+        else if (arg == "-ich")
+        {
+            i++;
+            beauty_ch_sel = std::string( argv[i] );
+        }
+        else if (arg == "-ach")
+        {
+            i++;
+            albedo_ch_sel = std::string( argv[i] );
+        }
+        else if (arg == "-nch")
+        {
+            i++;
+            normal_ch_sel = std::string( argv[i] );
+        }
+        else if (arg == "-mvch")
+        {
+            i++;
+            mv_ch_sel = std::string( argv[i] );
+        }
+        else if (arg == "-pich")
+        {
+            i++;
+            pi_ch_sel = std::string( argv[i] );
+        }
         else if (arg == "-h" || arg == "--help")
         {
             printParams();
@@ -557,6 +863,165 @@ int main(int argc, char *argv[])
         cleanup();
         exitfunc(EXIT_FAILURE);
     }
+
+    // Resolve channels for beauty and optional guides (separate files, single-part multilayer, or multipart EXR)
+    std::vector<std::unique_ptr<OIIO::ImageBuf>> beauty_parts;
+    if (!loadSubimages(g_input_beauty.filename, beauty_parts))
+    {
+        cleanup();
+        exitfunc(EXIT_FAILURE);
+    }
+    const bool beauty_is_multilayer = (beauty_parts.size() > 1) || (beauty_parts[0]->spec().nchannels > 4);
+
+    ChannelSelection beauty_sel = beauty_ch_sel.empty()
+        ? resolveAnyInSubimages(beauty_parts, {"Combined", "Beauty", "beauty", "RGBA"}, 4)
+        : resolveInSubimages(beauty_parts, beauty_ch_sel, 4);
+    if (!beauty_sel.valid() && beauty_ch_sel.empty())
+        beauty_sel = {0, resolveDefaultBeautyChannels(beauty_parts[0]->spec(), 4)};
+    if (!beauty_sel.valid())
+    {
+        PrintError("Failed to find beauty channels '%s' in %s", beauty_ch_sel.c_str(), g_input_beauty.filename.c_str());
+        cleanup();
+        exitfunc(EXIT_FAILURE);
+    }
+    std::vector<int>& beauty_channels = beauty_sel.channels;
+    OIIO::ImageBuf* beauty_buf = beauty_parts[beauty_sel.subimage].get();
+    if (g_verbosity >= 2)
+        PrintInfo("Beauty channels (subimage %d): %s", beauty_sel.subimage,
+                  formatChannelList(beauty_buf->spec(), beauty_channels).c_str());
+
+    bool a_from_beauty = false, n_from_beauty = false, mv_from_beauty = false, pi_from_beauty = false;
+    ChannelSelection albedo_sel, normal_sel, mv_sel, pi_sel;
+
+    if (a_loaded)
+    {
+        albedo_sel = {0, albedo_ch_sel.empty()
+            ? resolveDefaultBeautyChannels(g_input_albedo.data->spec(), 4)
+            : resolveChannels(g_input_albedo.data->spec(), albedo_ch_sel, 4)};
+        if (!albedo_sel.valid())
+        {
+            PrintError("Failed to find albedo channels '%s' in %s", albedo_ch_sel.c_str(), g_input_albedo.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+    }
+    else if (!albedo_ch_sel.empty())
+    {
+        albedo_sel = resolveInSubimages(beauty_parts, albedo_ch_sel, 4);
+        if (!albedo_sel.valid())
+        {
+            PrintError("Failed to find albedo channels '%s' in %s", albedo_ch_sel.c_str(), g_input_beauty.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        a_loaded = a_from_beauty = true;
+    }
+    else if (beauty_is_multilayer)
+    {
+        albedo_sel = resolveAnyInSubimages(beauty_parts, {"Denoising Albedo", "denoise_albedo", "albedo", "diffuse_albedo", "Diffuse Color"}, 4);
+        if (albedo_sel.valid())
+            a_loaded = a_from_beauty = true;
+    }
+    std::vector<int>& albedo_channels = albedo_sel.channels;
+    if (a_loaded && g_verbosity >= 2)
+        PrintInfo("Albedo channels%s: %s", a_from_beauty ? " (from input)" : "",
+                  formatChannelList((a_from_beauty ? beauty_parts[albedo_sel.subimage].get() : g_input_albedo.data)->spec(), albedo_channels).c_str());
+
+    if (n_loaded)
+    {
+        normal_sel = {0, normal_ch_sel.empty()
+            ? resolveDefaultBeautyChannels(g_input_normal.data->spec(), 4)
+            : resolveChannels(g_input_normal.data->spec(), normal_ch_sel, 4)};
+        if (!normal_sel.valid())
+        {
+            PrintError("Failed to find normal channels '%s' in %s", normal_ch_sel.c_str(), g_input_normal.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+    }
+    else if (!normal_ch_sel.empty())
+    {
+        normal_sel = resolveInSubimages(beauty_parts, normal_ch_sel, 4);
+        if (!normal_sel.valid())
+        {
+            PrintError("Failed to find normal channels '%s' in %s", normal_ch_sel.c_str(), g_input_beauty.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        n_loaded = n_from_beauty = true;
+    }
+    else if (beauty_is_multilayer && a_loaded)
+    {
+        normal_sel = resolveAnyInSubimages(beauty_parts, {"Denoising Normal", "normal", "N", "Normal"}, 4);
+        if (normal_sel.valid())
+            n_loaded = n_from_beauty = true;
+    }
+    std::vector<int>& normal_channels = normal_sel.channels;
+    if (n_loaded && g_verbosity >= 2)
+        PrintInfo("Normal channels%s: %s", n_from_beauty ? " (from input)" : "",
+                  formatChannelList((n_from_beauty ? beauty_parts[normal_sel.subimage].get() : g_input_normal.data)->spec(), normal_channels).c_str());
+
+    if (mv_loaded)
+    {
+        mv_sel = {0, mv_ch_sel.empty()
+            ? resolveDefaultBeautyChannels(g_input_motion_vectors.data->spec(), 2)
+            : resolveChannels(g_input_motion_vectors.data->spec(), mv_ch_sel, 2)};
+        if (!mv_sel.valid())
+        {
+            PrintError("Failed to find motion vector channels '%s' in %s", mv_ch_sel.c_str(), g_input_motion_vectors.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+    }
+    else if (!mv_ch_sel.empty())
+    {
+        mv_sel = resolveInSubimages(beauty_parts, mv_ch_sel, 2);
+        if (!mv_sel.valid())
+        {
+            PrintError("Failed to find motion vector channels '%s' in %s", mv_ch_sel.c_str(), g_input_beauty.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        mv_loaded = mv_from_beauty = true;
+    }
+    else if (beauty_is_multilayer)
+    {
+        mv_sel = resolveAnyInSubimages(beauty_parts, {"motion", "mv", "motionvector", "Vector", "velocity"}, 2);
+        if (mv_sel.valid())
+            mv_loaded = mv_from_beauty = true;
+    }
+    std::vector<int>& mv_channels = mv_sel.channels;
+    if (mv_loaded && g_verbosity >= 2)
+        PrintInfo("Motion vector channels%s: %s", mv_from_beauty ? " (from input)" : "",
+                  formatChannelList((mv_from_beauty ? beauty_parts[mv_sel.subimage].get() : g_input_motion_vectors.data)->spec(), mv_channels).c_str());
+
+    if (pi_loaded)
+    {
+        pi_sel = {0, pi_ch_sel.empty()
+            ? resolveDefaultBeautyChannels(g_input_prev_denoised_frame.data->spec(), 4)
+            : resolveChannels(g_input_prev_denoised_frame.data->spec(), pi_ch_sel, 4)};
+        if (!pi_sel.valid())
+        {
+            PrintError("Failed to find previous frame channels '%s' in %s", pi_ch_sel.c_str(), g_input_prev_denoised_frame.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+    }
+    else if (!pi_ch_sel.empty())
+    {
+        pi_sel = resolveInSubimages(beauty_parts, pi_ch_sel, 4);
+        if (!pi_sel.valid())
+        {
+            PrintError("Failed to find previous frame channels '%s' in %s", pi_ch_sel.c_str(), g_input_beauty.filename.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        pi_loaded = pi_from_beauty = true;
+    }
+    std::vector<int>& pi_channels = pi_sel.channels;
+    if (pi_loaded && g_verbosity >= 2)
+        PrintInfo("Previous frame channels%s: %s", pi_from_beauty ? " (from input)" : "",
+                  formatChannelList((pi_from_beauty ? beauty_parts[pi_sel.subimage].get() : g_input_prev_denoised_frame.data)->spec(), pi_channels).c_str());
 
     // If a normal AOV is loaded then we also require an albedo AOV
     if (n_loaded && !a_loaded)
@@ -590,15 +1055,20 @@ int main(int argc, char *argv[])
     }
 
 
+    OIIO::ImageBuf* albedo_buf = a_from_beauty ? beauty_parts[albedo_sel.subimage].get() : g_input_albedo.data;
+    OIIO::ImageBuf* normal_buf = n_from_beauty ? beauty_parts[normal_sel.subimage].get() : g_input_normal.data;
+    OIIO::ImageBuf* mv_buf     = mv_from_beauty ? beauty_parts[mv_sel.subimage].get() : g_input_motion_vectors.data;
+    OIIO::ImageBuf* pi_buf     = pi_from_beauty ? beauty_parts[pi_sel.subimage].get() : g_input_prev_denoised_frame.data;
+
     OIIO::ROI beauty_roi, albedo_roi, normal_roi, mv_roi, pi_roi;
-    beauty_roi = OIIO::get_roi_full(g_input_beauty.data->spec());
+    beauty_roi = OIIO::get_roi_full(beauty_buf->spec());
     int b_width = beauty_roi.width();
     int b_height = beauty_roi.height();
     if (a_loaded)
     {
-        albedo_roi = OIIO::get_roi_full(g_input_albedo.data->spec());
+        albedo_roi = OIIO::get_roi_full(albedo_buf->spec());
         if (n_loaded)
-            normal_roi = OIIO::get_roi_full(g_input_normal.data->spec());
+            normal_roi = OIIO::get_roi_full(normal_buf->spec());
     }
 
     // Check that our feature buffers are the same resolution as our beauty
@@ -630,7 +1100,7 @@ int main(int argc, char *argv[])
     int mv_height = 0;
     if (mv_loaded)
     {
-        mv_roi = OIIO::get_roi_full(g_input_motion_vectors.data->spec());
+        mv_roi = OIIO::get_roi_full(mv_buf->spec());
         mv_width = mv_roi.width();
         mv_height = mv_roi.height();
         if (mv_width != b_width || mv_height != b_height)
@@ -645,7 +1115,7 @@ int main(int argc, char *argv[])
     int pi_height = 0;
     if (pi_loaded)
     {
-        pi_roi = OIIO::get_roi_full(g_input_prev_denoised_frame.data->spec());
+        pi_roi = OIIO::get_roi_full(pi_buf->spec());
         pi_width = pi_roi.width();
         pi_height = pi_roi.height();
         if (pi_width != b_width || pi_height != b_height)
@@ -669,7 +1139,7 @@ int main(int argc, char *argv[])
     }
 
     // Allocate space for our pixel data
-    std::vector<float> beauty_pixels(b_width * b_height * beauty_roi.nchannels());
+    std::vector<float> beauty_pixels(static_cast<size_t>(b_width) * b_height * beauty_channels.size());
     std::vector<std::vector<float> > aov_pixels(g_input_aov.size());
 
     // Select the GPU we want to use
@@ -713,8 +1183,7 @@ int main(int argc, char *argv[])
     if (denoise_aovs)
         model = OPTIX_DENOISER_MODEL_KIND_AOV;
 
-    // If denoiser-internal data are read or written we select kernel-prediction mode. Otherwise use the
-    // obsolete direct prediction which does not require denoiser-internal data between frames.
+    // If denoiser-internal data are read/written or sequence mode is active, select kernel-prediction temporal mode.
     if (pi_loaded)
         model = pid_loaded || !output_internal_data_filename.empty() ? OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV : OPTIX_DENOISER_MODEL_KIND_TEMPORAL;
     OPTIX_CHECK( optixDenoiserCreate(optix_context, model, &denoiser_options, &optix_denoiser) );
@@ -774,7 +1243,7 @@ int main(int argc, char *argv[])
         l.output.format             = OPTIX_PIXEL_FORMAT_FLOAT4;
     }
 
-    // If we have a previous frame then alloacte a buffer for that too
+    // If we have a previous frame or are running a temporal sequence, allocate previousOutput buffer
     if (pi_loaded)
     {
         auto& l = layers[0];
@@ -813,7 +1282,7 @@ int main(int argc, char *argv[])
 
     // motion vectors
     // if not given on the command line, assume it is the first frame and set them to zero (no motion)
-    // assume temporal mode if previous denoised image is given
+    // assume temporal mode if previous denoised image is given or running a sequence
     if (mv_loaded || pi_loaded)
     {
         CU_CHECK(cudaMalloc(((void**)&guide_layer.flow.data), sizeof(float) * 2 * b_width * b_height));
@@ -826,7 +1295,7 @@ int main(int argc, char *argv[])
             CU_CHECK(cudaMemset((void*)guide_layer.flow.data, 0, sizeof(float) * 2 * b_width * b_height));
     }
 
-    // Set up denoiser-internal data for temporal denoising. Assume temporal mode if previous denoised image is given.
+    // Set up denoiser-internal data for temporal denoising.
     if (pi_loaded)
     {
         size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
@@ -851,26 +1320,19 @@ int main(int argc, char *argv[])
     std::vector<float> host_scratch(buffer_size, 0.f);
 
     // Copy our beauty image data to the GPU
-    // Convert image to float4 to use with the denoiser
-    g_input_beauty.data->get_pixels(beauty_roi, OIIO::TypeDesc::FLOAT, &beauty_pixels[0]);
-    imageConvertFormat(&beauty_pixels[0], beauty_roi.nchannels(), &host_scratch[0], 4, b_width, b_height);
-    // Copy our data to the GPU
-    // First layer must always be beauty AOV
+    beauty_pixels = readChannels(*beauty_buf, beauty_roi, beauty_channels);
+    memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
+    imageConvertFormat(&beauty_pixels[0], (uint8_t)beauty_channels.size(), &host_scratch[0], 4, b_width, b_height);
     CU_CHECK(cudaMemcpy((void*)layers[0].input.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
 
-    // Copy our previous denoised frane data to the GPU
     if (pi_loaded)
     {
-        // Convert image to float4 to use with the denoiser
-        std::vector<float> pi_pixels(b_width * b_height * pi_roi.nchannels());
-        g_input_prev_denoised_frame.data->get_pixels(pi_roi, OIIO::TypeDesc::FLOAT, &pi_pixels[0]);
-        imageConvertFormat(&pi_pixels[0], pi_roi.nchannels(), &host_scratch[0], 4, b_width, b_height);
-        // Copy our data to the GPU
-        // First layer must always be beauty AOV
+        std::vector<float> pi_pixels = readChannels(*pi_buf, pi_roi, pi_channels);
+        memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
+        imageConvertFormat(&pi_pixels[0], (uint8_t)pi_channels.size(), &host_scratch[0], 4, b_width, b_height);
         CU_CHECK(cudaMemcpy((void*)layers[0].previousOutput.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
     }
 
-    // Copy previous denoiser-internal data to the GPU
     if (pid_loaded)
     {
         size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
@@ -880,11 +1342,10 @@ int main(int argc, char *argv[])
     if (a_loaded)
     {
         // Copy albedo image data to the GPU
-        std::vector<float> albedo_pixels(a_width * a_height * albedo_roi.nchannels());
-        g_input_albedo.data->get_pixels(albedo_roi, OIIO::TypeDesc::FLOAT, &albedo_pixels[0]);
+        std::vector<float> albedo_pixels = readChannels(*albedo_buf, albedo_roi, albedo_channels);
         memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
         // Convert image to float4 to use with the denoiser
-        imageConvertFormat(&albedo_pixels[0], albedo_roi.nchannels(), &host_scratch[0], 4, a_width, a_height);
+        imageConvertFormat(&albedo_pixels[0], (uint8_t)albedo_channels.size(), &host_scratch[0], 4, a_width, a_height);
         // Copy our data to the GPU
         CU_CHECK(cudaMemcpy((void*)guide_layer.albedo.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
     }
@@ -892,24 +1353,22 @@ int main(int argc, char *argv[])
     if (n_loaded)
     {
         // Copy normal image data to the GPU
-        std::vector<float> normal_pixels(n_width * n_height * normal_roi.nchannels());
-        g_input_normal.data->get_pixels(normal_roi, OIIO::TypeDesc::FLOAT, &normal_pixels[0]);
+        std::vector<float> normal_pixels = readChannels(*normal_buf, normal_roi, normal_channels);
         memset(&host_scratch[0], 0, sizeof(float) * buffer_size);
         // Convert image to float4 to use with the denoiser
-        imageConvertFormat(&normal_pixels[0], normal_roi.nchannels(), &host_scratch[0], 4, n_width, n_height);
+        imageConvertFormat(&normal_pixels[0], (uint8_t)normal_channels.size(), &host_scratch[0], 4, n_width, n_height);
         // Copy our data to the GPU
         CU_CHECK(cudaMemcpy((void*)guide_layer.normal.data, &host_scratch[0], sizeof(float) * buffer_size, cudaMemcpyHostToDevice));
     }
 
     if (mv_loaded)
     {
-        // Copy normal image data to the GPU
-        std::vector<float> mv_pixels(mv_width * mv_height * mv_roi.nchannels());
-        g_input_motion_vectors.data->get_pixels(mv_roi, OIIO::TypeDesc::FLOAT, &mv_pixels[0]);
+        // Copy motion vector image data to the GPU
+        std::vector<float> mv_pixels = readChannels(*mv_buf, mv_roi, mv_channels);
         unsigned int mv_buffer_size = 2 * b_width * b_height;
         memset(&host_scratch[0], 0, sizeof(float) * mv_buffer_size);
-        // Convert image to float4 to use with the denoiser
-        imageConvertFormat(&mv_pixels[0], mv_roi.nchannels(), &host_scratch[0], 2, mv_width, mv_height);
+        // Convert image to float2 to use with the denoiser
+        imageConvertFormat(&mv_pixels[0], (uint8_t)mv_channels.size(), &host_scratch[0], 2, mv_width, mv_height);
         // Copy our data to the GPU
         CU_CHECK(cudaMemcpy((void*)guide_layer.flow.data, &host_scratch[0], sizeof(float) * mv_buffer_size, cudaMemcpyHostToDevice));
     }
@@ -966,7 +1425,7 @@ int main(int argc, char *argv[])
         unsigned int num_channels = 0;
         if (i == 0)
         {
-            num_channels = beauty_roi.nchannels();
+            num_channels = (unsigned int)beauty_channels.size();
         }
         else
         {
@@ -981,20 +1440,65 @@ int main(int argc, char *argv[])
     // Copy internal data back to the CPU
     if (!output_internal_data_filename.empty())
     {
+        const std::string oid_path = output_internal_data_filename;
         size_t internal_size = b_width * b_height * denoiser_sizes.internalGuideLayerPixelSizeInBytes;
         std::vector<char> idata(internal_size);
         CU_CHECK(cudaMemcpy((void*)&idata[0], (void*)guide_layer.outputInternalGuideLayer.data, internal_size, cudaMemcpyDeviceToHost));
 
-        std::ofstream file( output_internal_data_filename.c_str(), std::ios::binary);
+        std::ofstream file( oid_path.c_str(), std::ios::binary);
         if (file.is_open())
         {
             file.write(&idata[0], internal_size);
-            PrintInfo("Wrote denoiser-internal data: %s", output_internal_data_filename.c_str());
+            PrintInfo("Wrote denoiser-internal data: %s", oid_path.c_str());
         }
         else
         {
-            PrintError(" Could not save file %s", output_internal_data_filename.c_str());
+            PrintError(" Could not save file %s", oid_path.c_str());
         }
+    }
+
+    // Set our OIIO pixels (preserves non-beauty layers/subimages in multilayer/multipart EXR inputs)
+    if (!writeChannels(*beauty_buf, beauty_roi, beauty_channels, beauty_pixels))
+        PrintError("Something went wrong setting pixels of file %s", g_input_beauty.filename.c_str());
+
+    // Save the output image
+    std::string out_path = g_input_beauty.output_filename;
+    if (!out_suffix.empty())
+    {
+        if (out_path.empty())
+            out_path = g_input_beauty.filename;
+        int ext_loc = (int)out_path.find_last_of(".");
+        const char* ext_c = out_path.c_str() + ext_loc;
+        out_path = out_path.substr(0, ext_loc) + out_suffix + ext_c;
+    }
+    remove(out_path.c_str());
+    if (writeMultipartImage(out_path, beauty_parts))
+        PrintInfo("Written out: %s", out_path.c_str());
+    else
+        PrintError("Could not save file %s", out_path.c_str());
+
+    // Save all the additional AOVs that have been denoised
+    aov = 0;
+    for (auto& it : g_input_aov)
+    {
+        auto& a = it.second;
+        // Set our OIIO pixels
+        OIIO::ROI aov_roi = OIIO::get_roi_full(a.data->spec());
+        if (!a.data->set_pixels(aov_roi, OIIO::TypeDesc::FLOAT, &aov_pixels[aov][0]))
+            PrintError("Something went wrong setting pixels of file %s", a.filename.c_str());
+        std::string aov_out_path = a.output_filename;
+        int ext_loc = (int)a.output_filename.find_last_of(".");
+        const char* ext_c = aov_out_path.c_str() + ext_loc;
+        aov_out_path = aov_out_path.substr(0, ext_loc) + out_suffix + ext_c;
+
+        if (a.data->write(aov_out_path))
+            PrintInfo("Written out: %s", aov_out_path.c_str());
+        else
+        {
+            PrintError("Could not save file %s", aov_out_path.c_str());
+            PrintError("[OIIO]: %s", a.data->geterror().c_str());
+        }
+        aov++;
     }
 
     // Remove our gpu buffers
@@ -1017,58 +1521,6 @@ int main(int argc, char *argv[])
     OPTIX_CHECK( optixDeviceContextDestroy(optix_context) );
     // Delete our CUDA stream as well
     CU_CHECK(cudaStreamDestroy(cuda_stream));
-
-
-    // If the image already exists delete it
-    remove(g_input_beauty.output_filename.c_str());
-
-    // Set our OIIO pixels
-    if (!g_input_beauty.data->set_pixels(beauty_roi, OIIO::TypeDesc::FLOAT, &beauty_pixels[0]))
-        PrintError("Something went wrong setting pixels of file %s", g_input_beauty.filename.c_str());
-
-    // Save the output image
-    std::string out_path = g_input_beauty.output_filename;
-    if (!out_suffix.empty())
-    {
-        if (g_input_beauty.output_filename.empty())
-            g_input_beauty.output_filename = g_input_beauty.filename;
-        int ext_loc = (int)g_input_beauty.output_filename.find_last_of(".");
-        const char* ext_c = g_input_beauty.output_filename.c_str()+ext_loc;
-        std::string ext(ext_c);
-        out_path = g_input_beauty.output_filename.substr(0, ext_loc) + out_suffix + ext_c;
-    }
-    if (g_input_beauty.data->write(out_path))
-        PrintInfo("Written out: %s", out_path.c_str());
-    else
-    {
-        PrintError("Could not save file %s", out_path.c_str());
-        PrintError("[OIIO]: %s", g_input_beauty.data->geterror().c_str());
-    }
-
-    // Save all the additional AOVs that have been denoised
-    aov = 0;
-    for (auto& it : g_input_aov)
-    {
-        auto& a = it.second;
-        // Set our OIIO pixels
-        OIIO::ROI aov_roi = OIIO::get_roi_full(a.data->spec());
-        if (!a.data->set_pixels(aov_roi, OIIO::TypeDesc::FLOAT, &aov_pixels[aov][0]))
-            PrintError("Something went wrong setting pixels of file %s", a.filename.c_str());
-        std::string out_path = a.output_filename;
-        int ext_loc = (int)a.output_filename.find_last_of(".");
-        const char* ext_c = out_path.c_str()+ext_loc;
-        std::string ext(ext_c);
-        out_path = out_path.substr(0, ext_loc) + out_suffix + ext_c;
-
-        if (a.data->write(out_path))
-            PrintInfo("Written out: %s", out_path.c_str());
-        else
-        {
-            PrintError("Could not save file %s", out_path.c_str());
-            PrintError("[OIIO]: %s", a.data->geterror().c_str());
-        }
-        aov++;
-    }
 
     PrintInfo("Done!");
     cleanup();
