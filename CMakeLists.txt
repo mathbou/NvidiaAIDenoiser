@@ -7,7 +7,7 @@ include(GNUInstallDirs)
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${PROJECT_SOURCE_DIR}/cmake)
 
 # Add CUDA
-find_package(CUDA 13.5 REQUIRED)
+find_package(CUDA 13.0 REQUIRED)
 
 find_package(OpenImageIO CONFIG REQUIRED)
 find_package(OpenEXR CONFIG REQUIRED)
