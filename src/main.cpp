@@ -39,8 +39,9 @@
 #include <winternl.h>
 #endif
 
-#define DENOISER_MAJOR_VERSION 3
+#define DENOISER_MAJOR_VERSION 4
 #define DENOISER_MINOR_VERSION 0
+#define DENOISER_PATCH_VERSION 0
 
 // Simple struct to hold information about our images
 struct ImageInfo
@@ -902,7 +903,7 @@ int main(int argc, char *argv[])
             break;
         }
     }
-    PrintInfo("Launching Nvidia AI Denoiser command line app v%d.%d", DENOISER_MAJOR_VERSION, DENOISER_MINOR_VERSION);
+    PrintInfo("Launching Nvidia AI Denoiser command line app v%d.%d.%d", DENOISER_MAJOR_VERSION, DENOISER_MINOR_VERSION, DENOISER_PATCH_VERSION);
     PrintInfo("Created by Declan Russell (25/12/2017 ~ Merry Christmas!)");
 
     if (!discoverDevices())
