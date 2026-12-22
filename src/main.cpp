@@ -24,6 +24,8 @@
 #include <filesystem>
 #include <memory>
 #include <future>
+#include <mutex>
+#include <functional>
 #include <OpenEXR/ImfMultiPartInputFile.h>
 #include <OpenEXR/ImfMultiPartOutputFile.h>
 #include <OpenEXR/ImfInputPart.h>
@@ -64,8 +66,26 @@ std::chrono::high_resolution_clock::time_point g_app_start_time;
 // Device count
 std::vector<cudaDeviceProp> g_device_props;
 
+// Mutex for thread-safe logging and active async task join pointers for error-path cleanup
+std::mutex g_log_mutex;
+std::future<void>* g_active_write_future = nullptr;
+std::function<void()> g_join_next_future;
+
 void cleanup()
 {
+    if (g_join_next_future)
+    {
+        auto fn = std::move(g_join_next_future);
+        g_join_next_future = nullptr;
+        try { fn(); } catch (...) {}
+    }
+    if (g_active_write_future)
+    {
+        std::future<void>* wf = g_active_write_future;
+        g_active_write_future = nullptr;
+        if (wf->valid())
+            try { wf->get(); } catch (...) {}
+    }
     if (g_input_beauty.data) delete g_input_beauty.data;
     if (g_input_albedo.data) delete g_input_albedo.data;
     if (g_input_normal.data) delete g_input_normal.data;
@@ -90,24 +110,27 @@ void PrintInfo(const char *c, Args... args)
 {
     if (!g_verbosity)
         return;
-    char buffer[256];
-    sprintf(buffer, c, args...);
+    char buffer[1024];
+    snprintf(buffer, sizeof(buffer), c, args...);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     std::cout<<getTime()<<"         | "<<buffer<<std::endl;
 }
 
 template<typename... Args>
 void PrintWarning(const char *c, Args... args)
 {
-    char buffer[256];
-    sprintf(buffer, c, args...);
+    char buffer[1024];
+    snprintf(buffer, sizeof(buffer), c, args...);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     std::cerr<<getTime()<<" WARNING | "<<buffer<<std::endl;
 }
 
 template<typename... Args>
 void PrintError(const char *c, Args... args)
 {
-    char buffer[256];
-    sprintf(buffer, c, args...);
+    char buffer[1024];
+    snprintf(buffer, sizeof(buffer), c, args...);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     std::cerr<<getTime()<<" ERROR   | "<<buffer<<std::endl;
 }
 
@@ -524,7 +547,7 @@ inline bool writeMultipartImage(const std::string& out_path,
             ok = out->write_image(OIIO::TypeDesc::FLOAT, override_pixels->data());
         else
         {
-            const OIIO::ROI roi = OIIO::get_roi_full(spec);
+            const OIIO::ROI roi = OIIO::get_roi(spec);
             std::vector<float> pixels(static_cast<size_t>(roi.width()) * roi.height() * spec.nchannels);
             ok = parts[0]->get_pixels(roi, OIIO::TypeDesc::FLOAT, pixels.data()) &&
                  out->write_image(OIIO::TypeDesc::FLOAT, pixels.data());
@@ -564,7 +587,7 @@ inline bool writeMultipartImage(const std::string& out_path,
         else
         {
             const OIIO::ImageSpec& spec = parts[s]->spec();
-            const OIIO::ROI roi = OIIO::get_roi_full(spec);
+            const OIIO::ROI roi = OIIO::get_roi(spec);
             std::vector<float> pixels(static_cast<size_t>(roi.width()) * roi.height() * spec.nchannels);
             ok = parts[s]->get_pixels(roi, OIIO::TypeDesc::FLOAT, pixels.data()) &&
                  out->write_image(OIIO::TypeDesc::FLOAT, pixels.data());
@@ -591,12 +614,13 @@ inline std::string formatChannelList(const OIIO::ImageSpec& spec, const std::vec
     return out;
 }
 
-inline std::vector<float> readChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi, const std::vector<int>& channels)
+inline bool readChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi, const std::vector<int>& channels, std::vector<float>& out)
 {
     const size_t npixels = static_cast<size_t>(roi.width()) * roi.height();
     const int total_ch = roi.nchannels();
     std::vector<float> all(npixels * total_ch);
-    buf.get_pixels(roi, OIIO::TypeDesc::FLOAT, all.data());
+    if (!buf.get_pixels(roi, OIIO::TypeDesc::FLOAT, all.data()))
+        return false;
 
     if ((int)channels.size() == total_ch)
     {
@@ -604,14 +628,17 @@ inline std::vector<float> readChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi
         for (int c = 0; c < total_ch; ++c)
             if (channels[c] != c) { identity = false; break; }
         if (identity)
-            return all;
+        {
+            out = std::move(all);
+            return true;
+        }
     }
 
-    std::vector<float> out(npixels * channels.size());
+    out.resize(npixels * channels.size());
     for (size_t i = 0; i < npixels; ++i)
         for (size_t c = 0; c < channels.size(); ++c)
             out[i * channels.size() + c] = all[i * total_ch + channels[c]];
-    return out;
+    return true;
 }
 
 inline bool writeChannels(OIIO::ImageBuf& buf, const OIIO::ROI& roi, const std::vector<int>& channels, const std::vector<float>& src)
@@ -773,6 +800,11 @@ inline bool parseFileSpec(const std::string& raw, FileSpec& spec, std::string& e
     size_t search_from = (raw.size() >= 2 && std::isalpha((unsigned char)raw[0]) && raw[1] == ':') ? 2 : 0;
     size_t colon = raw.find(':', search_from);
     spec.path = (colon == std::string::npos) ? raw : raw.substr(0, colon);
+    if (spec.path.empty())
+    {
+        err = "Empty file path in '" + raw + "'";
+        return false;
+    }
     if (colon == std::string::npos)
         return true;
     std::stringstream ss(raw.substr(colon + 1));
@@ -788,6 +820,11 @@ inline bool parseFileSpec(const std::string& raw, FileSpec& spec, std::string& e
         }
         const std::string key = token.substr(0, eq);
         const std::string val = token.substr(eq + 1);
+        if (val.empty())
+        {
+            err = "Empty layer/channel value for key '" + key + "'";
+            return false;
+        }
         if (key == "b") spec.beauty = val;
         else if (key == "a") spec.albedo = val;
         else if (key == "N" || key == "n") spec.normal = val;
@@ -859,6 +896,7 @@ int main(int argc, char *argv[])
             if (i >= argc)
             {
                PrintError("incorrect number of arguments for flag -v");
+               exitfunc(EXIT_FAILURE);
             }
             g_verbosity = std::stoi(std::string ( argv[i] ));
             break;
@@ -902,14 +940,22 @@ int main(int argc, char *argv[])
         printParams();
         exitfunc(EXIT_SUCCESS);
     }
+    auto requireNextArg = [&](int& idx, const std::string& flag) -> const char* {
+        if (idx + 1 >= argc)
+        {
+            PrintError("Missing value for flag %s", flag.c_str());
+            cleanup();
+            exitfunc(EXIT_FAILURE);
+        }
+        return argv[++idx];
+    };
     for (int i=1; i<argc; i++)
     {
         const std::string arg( argv[i] );
         if (arg == "-i")
         {
-            i++;
             std::string err;
-            if (!parseFileSpec(std::string(argv[i]), input_spec, err))
+            if (!parseFileSpec(std::string(requireNextArg(i, arg)), input_spec, err))
             {
                 PrintError("Invalid -i spec: %s", err.c_str());
                 cleanup();
@@ -923,43 +969,37 @@ int main(int argc, char *argv[])
         }
         else if (arg == "-s")
         {
-            i++;
-            frame_start = std::stoi(std::string( argv[i] ));
+            frame_start = std::stoi(std::string(requireNextArg(i, arg)));
             has_start = true;
         }
         else if (arg == "-e")
         {
-            i++;
-            frame_end = std::stoi(std::string( argv[i] ));
+            frame_end = std::stoi(std::string(requireNextArg(i, arg)));
             has_end = true;
         }
         else if(arg == "-o")
         {
-            i++;
-            output_pattern = std::string( argv[i] );
+            output_pattern = std::string(requireNextArg(i, arg));
             g_input_beauty.output_filename = output_pattern;
             if (g_verbosity >= 2)
                 PrintInfo("Output image: %s", g_input_beauty.output_filename.c_str());
         }
         else if(arg == "-os")
         {
-            i++;
-            out_suffix = std::string( argv[i] );
+            out_suffix = std::string(requireNextArg(i, arg));
             if (g_verbosity >= 2)
                 PrintInfo("Output suffix: %s", out_suffix.c_str());
         }
         else if (arg == "-b")
         {
-            i++;
-            std::string blend_string( argv[i] );
+            std::string blend_string(requireNextArg(i, arg));
             blend = std::stof(blend_string);
             if (g_verbosity >= 2)
                 PrintInfo("Blend amount: %f", blend);
         }
         else if (arg == "-gpu")
         {
-            i++;
-            std::string gpu_string( argv[i] );
+            std::string gpu_string(requireNextArg(i, arg));
             int gpu = std::stoi(gpu_string);
             if (gpu < 0 || gpu >= (int)g_device_props.size())
             {
@@ -971,10 +1011,9 @@ int main(int argc, char *argv[])
         }
         else if (arg == "-g" || arg == "--guides")
         {
-            i++;
             FileSpec gs;
             std::string err;
-            if (!parseFileSpec(std::string(argv[i]), gs, err))
+            if (!parseFileSpec(std::string(requireNextArg(i, arg)), gs, err))
             {
                 PrintError("Invalid -g spec: %s", err.c_str());
                 cleanup();
@@ -1005,8 +1044,7 @@ int main(int argc, char *argv[])
         }
         else if (arg == "-m" || arg == "--mode")
         {
-            i++;
-            const std::string mode_str( argv[i] );
+            const std::string mode_str(requireNextArg(i, arg));
             if (mode_str == "temporal")
             {
                 force_spatial = false;
@@ -1282,13 +1320,16 @@ int main(int argc, char *argv[])
         exitfunc(EXIT_FAILURE);
     }
 
-    // Treat -o as a folder if it is an existing directory, ends with a slash, or has no extension
+    // Treat -o as a folder if: existing directory, trailing slash, no extension,
+    // or sequence mode where -o itself does not contain a frame pattern.
     bool output_is_dir = false;
     if (!output_pattern.empty())
     {
         const char back = output_pattern.back();
         const std::filesystem::path op(output_pattern);
-        output_is_dir = std::filesystem::is_directory(op) || back == '/' || back == '\\' || !op.has_extension();
+        const bool seq_without_pattern = sequence_mode && !hasFramePattern(output_pattern);
+        output_is_dir = std::filesystem::is_directory(op) || back == '/' || back == '\\' ||
+                        !op.has_extension() || seq_without_pattern;
         if (output_is_dir)
         {
             const std::filesystem::path ip(g_input_beauty.filename);
@@ -1320,14 +1361,14 @@ int main(int argc, char *argv[])
     OIIO::ImageBuf* mv_buf     = mv_from_beauty ? beauty_parts[mv_sel.subimage].get() : (mv_loaded ? guide_sources[mv_guide_idx].parts[mv_sel.subimage].get() : nullptr);
 
     OIIO::ROI beauty_roi, albedo_roi, normal_roi, mv_roi;
-    beauty_roi = OIIO::get_roi_full(beauty_buf->spec());
+    beauty_roi = OIIO::get_roi(beauty_buf->spec());
     int b_width = beauty_roi.width();
     int b_height = beauty_roi.height();
     if (a_loaded)
     {
-        albedo_roi = OIIO::get_roi_full(albedo_buf->spec());
+        albedo_roi = OIIO::get_roi(albedo_buf->spec());
         if (n_loaded)
-            normal_roi = OIIO::get_roi_full(normal_buf->spec());
+            normal_roi = OIIO::get_roi(normal_buf->spec());
     }
 
     // Check that our feature buffers are the same resolution as our beauty
@@ -1359,7 +1400,7 @@ int main(int argc, char *argv[])
     int mv_height = 0;
     if (mv_loaded)
     {
-        mv_roi = OIIO::get_roi_full(mv_buf->spec());
+        mv_roi = OIIO::get_roi(mv_buf->spec());
         mv_width = mv_roi.width();
         mv_height = mv_roi.height();
         if (mv_width != b_width || mv_height != b_height)
@@ -1369,9 +1410,6 @@ int main(int argc, char *argv[])
             exitfunc(EXIT_FAILURE);
         }
     }
-
-    // Allocate space for our pixel data
-    std::vector<float> beauty_pixels(static_cast<size_t>(b_width) * b_height * beauty_channels.size());
 
     // Select the GPU we want to use
     CU_CHECK(cudaSetDevice(selected_device_id));
@@ -1589,7 +1627,7 @@ int main(int argc, char *argv[])
         }
 
         OIIO::ImageBuf* f_beauty_buf = fd.beauty_parts[beauty_sel.subimage].get();
-        fd.beauty_roi = OIIO::get_roi_full(f_beauty_buf->spec());
+        fd.beauty_roi = OIIO::get_roi(f_beauty_buf->spec());
         if (fd.beauty_roi.width() != b_width || fd.beauty_roi.height() != b_height)
         {
             fd.error = "Frame " + std::to_string(frame) + " resolution does not match first frame";
@@ -1635,7 +1673,12 @@ int main(int argc, char *argv[])
             }
             else
                 gbuf = static_buf;
-            std::vector<float> pix = readChannels(*gbuf, roi, sel.channels);
+            std::vector<float> pix;
+            if (!readChannels(*gbuf, roi, sel.channels, pix))
+            {
+                fd.error = "Failed to read guide pixels for frame " + std::to_string(frame);
+                return;
+            }
             out_f = packToFloat(pix, (uint8_t)sel.channels.size(), dst_ch, gw, gh);
         };
 
@@ -1675,6 +1718,11 @@ int main(int argc, char *argv[])
     std::future<FrameData> next_future;
     std::future<void> write_future;
     const bool use_pipeline = sequence_mode;
+    g_active_write_future = &write_future;
+    g_join_next_future = [&]() {
+        if (next_future.valid())
+            (void)next_future.get();
+    };
 
     FrameData cur_fd = loadFrame(frame_start, std::move(beauty_parts));
     if (!cur_fd.ok)
@@ -1850,6 +1898,8 @@ int main(int argc, char *argv[])
 
     if (write_future.valid())
         write_future.get();
+    g_active_write_future = nullptr;
+    g_join_next_future = nullptr;
 
     // Remove our gpu buffers
     for (auto& l : layers)
