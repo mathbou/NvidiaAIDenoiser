@@ -802,6 +802,7 @@ void printParams()
     PrintInfo("-hdr [int]       : Use HDR training data (default 1)");
     PrintInfo("-gpu [int]       : Select which GPU to use for denoising (default 0)");
     PrintInfo("-repeat [int]    : Execute the denoiser N times. Useful for profiling.");
+    PrintInfo("-bo/--beauty-only: Output only the denoised beauty layer (R,G,B[,A])");
     g_verbosity = old_verbosity;
 }
 
@@ -876,6 +877,7 @@ int main(int argc, char *argv[])
     unsigned int selected_device_id = 0;
     unsigned int num_runs = 1;
     bool denoise_aovs = false;
+    bool beauty_only = false;
     if (argc == 1)
     {
         printParams();
@@ -1107,6 +1109,12 @@ int main(int argc, char *argv[])
         {
             i++;
             pi_ch_sel = std::string( argv[i] );
+        }
+        else if (arg == "-bo" || arg == "--beauty-only")
+        {
+            beauty_only = true;
+            if (g_verbosity >= 2)
+                PrintInfo("Beauty-only output enabled");
         }
         else if (arg == "-h" || arg == "--help")
         {
@@ -1980,10 +1988,55 @@ int main(int argc, char *argv[])
                           all_pixels = std::move(cur_fd.beauty_all),
                           denoised_f4 = std::move(beauty_out_f4),
                           in_path = cur_fd.beauty_filename,
-                          subidx = beauty_sel.subimage]() mutable {
+                          subidx = beauty_sel.subimage,
+                          beauty_only]() mutable {
             const size_t npixels = static_cast<size_t>(roi.width()) * roi.height();
             const size_t nch = std::min<size_t>(channels.size(), 4);
             remove(out_path.c_str());
+
+            if (beauty_only)
+            {
+                auto out = OIIO::ImageOutput::create(out_path);
+                if (!out)
+                {
+                    PrintError("Could not create output writer for %s", out_path.c_str());
+                    return;
+                }
+                const OIIO::ImageSpec& in_spec = parts[subidx]->spec();
+                OIIO::ImageSpec spec(roi.width(), roi.height(), (int)nch, in_spec.format);
+                spec.default_channel_names();
+                if (!in_spec.channelformats.empty())
+                {
+                    spec.channelformats.resize(nch);
+                    for (size_t c = 0; c < nch; ++c)
+                        spec.channelformats[c] = (channels[c] < (int)in_spec.channelformats.size())
+                            ? in_spec.channelformats[channels[c]]
+                            : in_spec.format;
+                }
+                const std::string comp = in_spec.get_string_attribute("compression");
+                if (!comp.empty())
+                    spec.attribute("compression", comp);
+
+                bool ok = out->open(out_path, spec);
+                if (ok)
+                {
+                    if (nch == 4)
+                        ok = out->write_image(OIIO::TypeDesc::FLOAT, denoised_f4.data());
+                    else
+                    {
+                        std::vector<float> packed(npixels * nch);
+                        for (size_t i = 0; i < npixels; ++i)
+                            for (size_t c = 0; c < nch; ++c)
+                                packed[i * nch + c] = denoised_f4[i * 4 + c];
+                        ok = out->write_image(OIIO::TypeDesc::FLOAT, packed.data());
+                    }
+                }
+                if (ok && out->close())
+                    PrintInfo("Written out: %s", out_path.c_str());
+                else
+                    PrintError("Could not save file %s: %s", out_path.c_str(), out->geterror().c_str());
+                return;
+            }
 
             // Patch denoised beauty directly into the original full-channel buffer
             const int total_ch = roi.nchannels();
