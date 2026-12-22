@@ -349,6 +349,55 @@ inline ChannelSelection resolveInSubimages(const std::vector<std::unique_ptr<OII
     return {};
 }
 
+struct RendererDefaults
+{
+    const char* name;
+    std::vector<const char*> beauty;
+    std::vector<const char*> albedo;
+    std::vector<const char*> normal;
+    std::vector<const char*> motion;
+};
+
+inline RendererDefaults detectRendererDefaults(const OIIO::ImageSpec& spec)
+{
+    bool is_arnold = !spec.get_string_attribute("arnold/version").empty();
+    bool is_blender = !spec.get_string_attribute("BlenderMultiChannel").empty() ||
+                      spec.get_string_attribute("Software").rfind("Blender", 0) == 0;
+    if (!is_arnold && !is_blender)
+    {
+        for (const auto& attr : spec.extra_attribs)
+        {
+            const std::string key = attr.name().string();
+            if (key.rfind("arnold/", 0) == 0) { is_arnold = true; break; }
+            if (key.rfind("cycles.", 0) == 0) { is_blender = true; break; }
+        }
+    }
+
+    if (is_arnold)
+        return {
+            "Arnold",
+            {"RGBA", "beauty"},
+            {"denoise_albedo", "denoise_albedo_noice", "albedo", "diffuse_albedo"},
+            {"N", "N_noice", "normal"},
+            {"motionvector", "motion", "mv"}
+        };
+    if (is_blender)
+        return {
+            "Blender",
+            {"Combined", "Beauty", "RGBA"},
+            {"Denoising Albedo", "Diffuse Color", "albedo"},
+            {"Denoising Normal", "Normal", "N"},
+            {"Vector", "motion", "mv"}
+        };
+    return {
+        "Generic",
+        {"Combined", "Beauty", "beauty", "RGBA"},
+        {"Denoising Albedo", "denoise_albedo", "albedo", "diffuse_albedo", "Diffuse Color"},
+        {"Denoising Normal", "normal", "N", "Normal"},
+        {"motion", "mv", "motionvector", "Vector", "velocity"}
+    };
+}
+
 inline ChannelSelection resolveAnyInSubimages(const std::vector<std::unique_ptr<OIIO::ImageBuf>>& parts,
                                               const std::vector<const char*>& candidates, int max_channels)
 {
@@ -872,9 +921,12 @@ int main(int argc, char *argv[])
         exitfunc(EXIT_FAILURE);
     }
     const bool beauty_is_multilayer = (beauty_parts.size() > 1) || (beauty_parts[0]->spec().nchannels > 4);
+    const RendererDefaults rdef = detectRendererDefaults(beauty_parts[0]->spec());
+    if (g_verbosity >= 2)
+        PrintInfo("Detected renderer: %s", rdef.name);
 
     ChannelSelection beauty_sel = beauty_ch_sel.empty()
-        ? resolveAnyInSubimages(beauty_parts, {"Combined", "Beauty", "beauty", "RGBA"}, 4)
+        ? resolveAnyInSubimages(beauty_parts, rdef.beauty, 4)
         : resolveInSubimages(beauty_parts, beauty_ch_sel, 4);
     if (!beauty_sel.valid() && beauty_ch_sel.empty())
         beauty_sel = {0, resolveDefaultBeautyChannels(beauty_parts[0]->spec(), 4)};
@@ -918,7 +970,7 @@ int main(int argc, char *argv[])
     }
     else if (beauty_is_multilayer)
     {
-        albedo_sel = resolveAnyInSubimages(beauty_parts, {"Denoising Albedo", "denoise_albedo", "albedo", "diffuse_albedo", "Diffuse Color"}, 4);
+        albedo_sel = resolveAnyInSubimages(beauty_parts, rdef.albedo, 4);
         if (albedo_sel.valid())
             a_loaded = a_from_beauty = true;
     }
@@ -952,7 +1004,7 @@ int main(int argc, char *argv[])
     }
     else if (beauty_is_multilayer && a_loaded)
     {
-        normal_sel = resolveAnyInSubimages(beauty_parts, {"Denoising Normal", "normal", "N", "Normal"}, 4);
+        normal_sel = resolveAnyInSubimages(beauty_parts, rdef.normal, 4);
         if (normal_sel.valid())
             n_loaded = n_from_beauty = true;
     }
@@ -986,7 +1038,7 @@ int main(int argc, char *argv[])
     }
     else if (beauty_is_multilayer)
     {
-        mv_sel = resolveAnyInSubimages(beauty_parts, {"motion", "mv", "motionvector", "Vector", "velocity"}, 2);
+        mv_sel = resolveAnyInSubimages(beauty_parts, rdef.motion, 2);
         if (mv_sel.valid())
             mv_loaded = mv_from_beauty = true;
     }
