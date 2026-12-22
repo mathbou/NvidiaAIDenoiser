@@ -10,9 +10,9 @@ This is a simple implementation of NVidia AI denoiser. You can find a pre-built 
 Compared to upstream [`DeclanRussell/NvidiaAIDenoiser`](https://github.com/DeclanRussell/NvidiaAIDenoiser), this fork adds:
 
 - **Multilayer & multipart EXR support:** denoises beauty directly from single-part multilayer (e.g. Arnold) and multipart (e.g. Blender) EXRs while preserving all other layers/subimages and original bit depths (including 16-bit `half` and 32-bit `float`).
-- **Renderer-aware AOV defaults:** automatically detects Arnold (`arnold/*`) and Blender/Cycles (`BlenderMultiChannel`, `cycles.*`) metadata and selects the right beauty, albedo, normal, and motion vector layers, with `-ich`/`-ach`/`-nch`/`-mvch`/`-pich` overrides.
+- **Renderer-aware AOV defaults:** automatically detects Arnold (`arnold/*`) and Blender/Cycles (`BlenderMultiChannel`, `cycles.*`) metadata and selects the right beauty, albedo, normal, and motion vector layers, with inline `:b=...:a=...:N=...:mv=...` overrides on `-i` and `-g`.
 - **Temporal sequence denoising:** accepts `#` (`####`) or printf (`%04d`) frame patterns in `-i`, auto-detects `-s`/`-e` from disk when omitted, and ping-pongs OptiX temporal history directly in GPU memory (no manual `-pi`/`-pid`/`-oid` wiring).
-- **Simpler companion-guide CLI (`-g` / `--guides`):** repeatable flag to point at one or more utility EXR files/sequences instead of repeating `-a`, `-n`, and `-mv`. Searches all subimages in `-a`/`-n`/`-mv` and `-g` files.
+- **Simpler companion-guide CLI (`-g` / `--guides`):** repeatable flag to point at one or more utility EXR files/sequences (with optional inline `:a=...:N=...:mv=...` overrides), searching all subimages automatically.
 - **Output flexibility & safety:** `-o` accepts a folder path (creates it if missing, reuses input filename with `-os`), refuses to target the same folder as `-i`, `-bo`/`--beauty-only` outputs only denoised `R,G,B[,A]` matching the input bit depth, and `-t`/`--temp-dir [path]` stages writes to local temp (default: OS temp) before moving/copying to HDD/network destinations.
 - **3-stage CPU/GPU pipeline & fast EXR I/O:** overlaps frame *N+1* prefetch, sequential GPU denoising on frame *N*, and async writing of frame *N−1*; reads single-part EXRs once and uses OpenEXR raw chunk copy (`OutputPart::copyPixels`, with `HALF` slice support) for untouched multipart subimages.
 - **Build & compatibility updates:** requires CUDA `>= 13.0` in `CMakeLists.txt`, checks for Turing (compute 7.5 / RTX 2000+) at runtime, links OpenEXR/Imath for raw multipart copy, and disables unused OpenImageIO codec plugins in `conanfile.txt` (keeps a small standalone `.exe` with faster rebuilds while supporting OpenEXR, PNG, JPEG, and TIFF).
@@ -20,13 +20,26 @@ Compared to upstream [`DeclanRussell/NvidiaAIDenoiser`](https://github.com/Decla
 ### Quick Examples
 ```powershell
 # Single-file or sequence multilayer EXR (range auto-detected)
-Denoiser.exe -i images\cube_arnold\cube.####.exr -o out\
+Denoiser.exe -i render.####.exr -o out\
 
 # Split 16-bit color + 32-bit guide sequences
-Denoiser.exe -i images\cube_splitted\cube.####.exr -g images\cube_splitted\cube.Utils.####.exr -o out\
+Denoiser.exe -i render.####.exr -g render.Utils.####.exr -o out\
 
 # Beauty-only output staged through OS temp before moving to a network share
 Denoiser.exe -i render.####.exr -g render.Utils.####.exr -o \\nas\shot\denoised\ -bo -t
+
+# Custom AOV names inline
+Denoiser.exe -i C:\renders\render.####.exr:b=R,G,B,A:a=albedo -g C:\renders\utils.####.exr:N=N_noice:mv=motionvector -o C:\out\
+
+# Explicit frame range with output suffix (written next to input files)
+Denoiser.exe -i render.%04d.exr -s 101 -e 200 -os _dn
+
+# Spatial mode (albedo + normal, no motion/temporal) or pure beauty mode (no AOVs)
+Denoiser.exe -i render.####.exr -m spatial -o out_spatial\
+Denoiser.exe -i render.####.exr -m beauty -o out_beauty\
+
+# Separate single-pass guide images with inline role assignment
+Denoiser.exe -i render.exr -g albedo.exr:a=RGBA -g normal.exr:N=RGBA -o denoised.exr
 ```
 
 ## Building
@@ -42,34 +55,22 @@ cmake --install build --config Release
 ```
 
 ## Usage
-Command line parameters:
-* -v [int]         : log verbosity level 0:disabled 1:simple 2:full (default 2)
-* -i [string]      : path to input image or sequence (# / %0Xd, supports multilayer EXR)
-* -s [int]         : start frame for sequence denoising (optional; auto-detected from -i pattern)
-* -e [int]         : end frame for sequence denoising (optional; auto-detected from -i pattern)
-* -ich [string]    : beauty layer/subimage or comma-separated channels (default: per-renderer, e.g. Combined/RGBA/R,G,B[,A])
-* -pi [string]     : path to previous denoised result (optional; not needed in sequence mode)
-* -pich [string]   : previous denoised layer or channels (default: R,G,B[,A] in -pi)
-* -aov%d [string]  : path to additional input AOV image to denoise
-* -oaov%d [string] : path to output image for additional denoised AOV
-* -o [string]      : path to output image or folder (reuses input filename when folder)
-* -os [string]     : output suffix appended to input filename to create output image filename
-* -a [string]      : path to input albedo AOV (optional)
-* -ach [string]    : albedo layer/subimage or channels (default: per-renderer, e.g. Arnold denoise_albedo/albedo, Blender Denoising Albedo)
-* -n [string]      : path to input normal AOV (optional, requires albedo AOV)
-* -nch [string]    : normal layer/subimage or channels (default: per-renderer, e.g. Arnold N, Blender Denoising Normal)
-* -mv [string]     : path to motion vector AOV (optional, required for single-frame temporal mode)
-* -mvch [string]   : motion vector layer/subimage or channels (default: per-renderer, e.g. Arnold motionvector, Blender Vector)
-* -g/--guides [str]: companion guide EXR(s) to search for albedo/normal/motion (repeatable)
-* -t/--temp-dir [p]: write EXRs to local temp dir first, then move/copy to -o (path optional; defaults to OS temp)
-* -pid [string]    : path to previous denoiser-internal per-frame data (optional; not needed in sequence mode)
-* -oid [string]    : path to current denoiser-internal per-frame data (optional; not needed in sequence mode)
-* -b [float]       : blend amount (default 0)
-* -hdr [int]       : Use HDR training data (default 1)
-* -gpu [int]       : Select which GPU to use for denoising (default 0)
-* -repeat [int]    : Execute the denoiser N times. Useful for profiling.
-* -bo/--beauty-only: Output only the denoised beauty layer (R,G,B[,A]), preserving input bit depth
-* -h/--help        : Lists command line parameters
+
+| Flag | Argument | Description |
+| --- | --- | --- |
+| `-i` | `<spec>` | Input image or sequence (`#` / `%0Xd`), with optional `:b=...:a=...:N=...:mv=...` overrides |
+| `-g`, `--guides` | `<spec>` | Companion guide EXR(s) with optional `:a=...:N=...:mv=...` overrides (repeatable) |
+| `-s` | `<int>` | Start frame for sequence denoising (optional; auto-detected from `-i`) |
+| `-e` | `<int>` | End frame for sequence denoising (optional; auto-detected from `-i`) |
+| `-o` | `<path>` | Output image or folder (reuses input filename when folder; cannot match `-i` folder) |
+| `-os` | `<suffix>` | Output suffix appended before the file extension |
+| `-m`, `--mode` | `<mode>` | `temporal` (default), `spatial` (albedo + normal), or `beauty` (no AOVs) |
+| `-bo`, `--beauty-only` | — | Output only denoised beauty (`R,G,B[,A]`), preserving input bit depth |
+| `-t`, `--temp-dir` | `[path]` | Stage writes to a local temp folder first (defaults to OS temp if omitted) |
+| `-b` | `<float>` | Blend amount between noisy input and denoised output (default: `0`) |
+| `-gpu` | `<int>` | CUDA GPU index to use (default: `0`) |
+| `-v` | `<int>` | Log verbosity: `0` disabled, `1` simple, `2` full (default: `2`) |
+| `-h`, `--help` | — | List command line parameters |
 
 You need to at least have an input and output for the app to run. If you also have them, you can add an albedo AOV or albedo and normal AOVs to improve the denoising. All images should be the same resolutions, not meeting this requirement will lead to unexpected results (likely a crash).
 
@@ -85,23 +86,6 @@ Here is a quick example scene that uses the images that can be found in the imag
 ### Denoised output
 
 ![RGBA_denoised.png](images/RGBA_denoised.png)
-
-## Legacy sequence batch script
-> **Note:** Native temporal sequence denoising is now built in via `-i <pattern>` (e.g. `render.####.exr`). The script below is kept from upstream for simple spatial (per-frame, non-temporal) batch runs on formats like JPG/PNG.
-
-* FILE_EXTENSION – the file extension of your image
-* PATH_TO_DENOISER – the full directory of the Denoiser.exe
-* OUTPUT_PREFIX – a prefix which is prepended to the name of the image to create the output name. I.e. with the prefix denoised_ the image test.jpg will become denoised_test.jpg
-
-```
-SET FILE_EXTENSION=jpg
-SET PATH_TO_DENOISER=D:\Projects\NvidiaAIDenoiser\Denoiser_v2.0
-SET OUTPUT_PREFIX=denoised_
-
-for /r %%v in (*.%FILE_EXTENSION%) do %PATH_TO_DENOISER%\Denoiser.exe -i "%%~nv.%FILE_EXTENSION%" -o "%OUTPUT_PREFIX%%%~nv.%FILE_EXTENSION%"
-
-cmd /k
-```
 
 # License info
 This project is shared under the [MIT License](https://mit-license.org/).
